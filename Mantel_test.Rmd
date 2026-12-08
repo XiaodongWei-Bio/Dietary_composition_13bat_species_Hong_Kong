@@ -1,0 +1,197 @@
+---
+title: "Mantel_test"
+output: html_document
+---
+This script aims for:
+1. Calculate cophenetic distance between bat species using stats::cophenetic() with host tree from TimeTree
+2. Do mantel test with host_distance v.s. diet_distance
+
+# Environment setting
+```{r message=FALSE, warning=FALSE}
+library(ape)
+library(vegan)
+library(tidyverse)
+library(phyloseq)
+library(ggplot2)
+library(dendextend)
+library(brms)
+library(ecodist)
+```
+
+```{r}
+wDIR = "C:/All_Bat_Species_metabarcoding/"
+set.seed(2025)
+```
+
+# Host Cophenetic distance
+
+load in tree file
+The tree was obtained from TimeTree and did some manual modification
+```{r}
+htTree <- read.tree(paste0(wDIR,"Bats_phylogeny/TimeTree/taxa_name_for_timetree_modi.nwk"))
+htTree_sub <- read.tree(paste0(wDIR,"Bats_phylogeny/TimeTree/subset_host_tree_modi.nwk"))
+
+# check the tree
+htTree$tip.label
+htTree$node.label
+print(htTree)
+plot(htTree)
+
+htTree_sub$tip.label
+htTree_sub$node.label
+print(htTree_sub)
+plot(htTree_sub)
+```
+
+calculate the distance between species pairs
+```{r}
+htDistance <- cophenetic(htTree)
+htDistance_sub <- cophenetic(htTree_sub)
+
+write.csv(htDistance, paste0(outDIR, "01_host_cophenetic_dist.csv"))
+write.csv(htDistance_sub, paste0(outDIR, "01_subhost_cophenetic_dist.csv"))
+
+dt_host <- as.dist(htDistance, diag = T) # include the diagonal elements in the output
+dt_host_sub <- as.dist(htDistance_sub, diag = T)
+
+```
+
+# Mantel test: Host vs Diet
+
+## Host dist - individual level prepare
+Now expand the host dist into the individual level
+Distance between two same-species individuals = 0
+```{r}
+#### Host dist expand function
+# here is a function to expand the host dist
+host_dist_expand <- function(meta_tab, dist_individual, dist_host_ori) {
+  
+  # check the dimension of dist and meta_tab
+  if (nrow(meta_tab) != attr(dist_individual, "Size")) {
+    stop("Not matched sample size in meta_tab and distance matrix")
+  }
+  
+  # reorder the samples in meta_tab
+  meta_tab <- meta_tab[match(attr(dist_individual, 'Labels'), rownames(meta_tab)), ]
+  
+  # hierarchy tab recording the species of samples
+  hierarchy <- data.frame(Sample_ID=rownames(meta_tab), Species_Name=meta_tab$Species_Name)
+  hierarchy$Species_Name <- sub(" ", "_", hierarchy$Species_Name)
+  
+  # check again if hierarchy$Sample_ID & dist_individual have the same order
+  check_point <- identical(attr(dist_individual, 'Labels'), hierarchy$Sample_ID)
+  
+  if (!check_point) {
+    stop("Not matched sample order in meta_tab and distance matrix")
+  }
+  
+  dt_names <- list('rownames'=hierarchy$Species_Name, 'colnames'=hierarchy$Species_Name)
+  
+  dt_host_blank <- matrix(nrow = nrow(meta_tab), ncol = nrow(meta_tab),
+                    dimnames = dt_names)
+  
+  host_matrix <- as.matrix(dist_host_ori)
+  
+  exp_host_matrix <- host_matrix[rownames(dt_host_blank), colnames(dt_host_blank)]
+  
+  exp_host_dist <- as.dist(exp_host_matrix)
+  
+  if (attr(dist_individual, "Size") != attr(exp_host_dist, "Size")) {
+    stop("Expanded host dist is not matched with input inidividual dist")
+  }
+  
+  return(exp_host_dist)
+}
+
+mt <- read.csv(paste0(wDIR, "/R_pipeline/Metadata_Combined_sample_MC_rmB_Unk_tidy_check_cated_factor_IDcheck.csv"), row.names = 1)
+
+# generate correspond host dist
+dt_host <- host_dist_expand(mt, dt_asv_bray, dt_host)
+```
+
+## dist load
+```{r}
+##################### COI dataset dist
+dt_asv_bray <- readRDS(paste0(wDIR, "R_pipeline/Diversity_output_IDcheck/Chapter6.0.2_dist_asv_abun.rds"))
+dt_asv_incid <- readRDS(paste0(wDIR, "R_pipeline/Diversity_output_IDcheck/Chapter6.0.2_dist_asv_incid.rds"))
+```
+
+## Mantel test
+```{r}
+
+####### setting variables
+identical(attr(dt_host, 'Size'), attr(dt_asv_bray, 'Size')) 
+
+mantel_host <- list()
+
+dist_list <- list(dt_asv_bray = dt_asv_bray,
+                  dt_asv_incid = dt_asv_incid
+                  )
+dist_1 <- dt_host
+dist_1_name <- "dt_host"
+
+######## for loop to collect the mantel result and plot
+for (i in seq_along(dist_list)) {
+  curr_dist <- dist_list[[i]]
+  curr_dist_name <- names(dist_list)[i]
+  
+  curr_mantel <- mantel(dist_1, curr_dist, method = "spearman", permutations=999, na.rm=TRUE)
+  
+  curr_result <- data.frame(
+    Dist1 = dist_1_name,
+    Dist2 = curr_dist_name,
+    Mantel_R = curr_mantel$statistic,
+    p_value = curr_mantel$signif,
+    method = curr_mantel$method
+  )
+  
+  mantel_host[[i]] <- curr_result
+}
+
+####### for loop to collect the plot
+for (i in seq_along(dist_list)) {
+  curr_dist <- dist_list[[i]]
+  curr_dist_name <- names(dist_list)[i]
+  
+  p_df <- data.frame(
+    Host_dist = as.vector(dist_1),
+    Curr_dist = as.vector(curr_dist)
+  )
+  
+  curr_result <- mantel_host[[i]]
+  
+  if (curr_result$Dist2 != curr_dist_name) {
+    stop("Wrong table match")
+  }
+  
+  line_note <- paste0("Mantel R=", round(curr_result$Mantel_R, 3), ", ",
+                      "p-value=", round(curr_result$p_value, 4))
+  
+  # scatter plot of two distance matrices
+  p <- ggplot(p_df, aes(y = Host_dist, x = Curr_dist)) +
+    geom_point(alpha = 0.4, color = "#1E90FF", size = 3) +
+    geom_smooth(method = "lm", fullrange = FALSE, color = "black", linetype = "dashed", se = FALSE) + # se = FALSE removed confidence band
+    labs(y = "Host Evolutionary Distance",
+       x = curr_dist_name,) +
+    coord_cartesian(ylim = c(-1, 128)) +
+    theme_classic() +
+    theme(panel.border = element_rect(color = "black", fill = NA)) + 
+    theme(axis.text = element_text(size = 14),
+          axis.title = element_text(size = 15,
+                                    face = "bold")) +
+    annotate("text", x = min(p_df$Curr_dist), y = 5,
+           label = line_note,
+           hjust = 0, vjust = 0)
+  
+  ggsave(paste0(outDIR, "Mantel1.1.2_Host_vs_", curr_dist_name, ".pdf"), plot = p)
+  ggsave(paste0(outDIR, "Mantel1.2.2_Host_vs_", curr_dist_name, ".png"), plot = p)
+}
+
+df_mantel_host <- do.call(rbind, mantel_host)
+
+```
+
+
+
+
+

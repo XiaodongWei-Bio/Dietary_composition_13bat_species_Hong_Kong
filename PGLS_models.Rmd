@@ -1,0 +1,226 @@
+---
+title: "PGLS_models"
+output: html_notebook
+---
+This script establishes multivariable PGLS model
+# Environmental loading
+```{r message=FALSE, warning=FALSE}
+library(car)
+library(corrplot)
+library(dplyr)
+library(tidyverse)
+library(lme4)
+library(lmerTest)
+library(glmmTMB)
+library(phylolm)
+library(phytools)
+library(MuMIn)
+```
+
+load in the data frame
+
+```{r}
+wDIR = "C:/All_Bat_Species_metabarcoding/"
+outDIR = paste0(wDIR, "R_pipeline/Diversity_output_IDcheck/")
+inDIR = paste0(wDIR, "R_pipeline/")
+
+sp_pcoa <- readRDS(paste0(outDIR, "Chapter8.1.0_sp_pcoa.RDS"))
+sp_pcoa <- sp_pcoa %>% rename_with(~ paste0(., ""), matches("PCoA"))
+
+rownames(sp_pcoa) <- sp_pcoa$Species_Name
+```
+
+# Check for multicollinearity
+
+generate correlation matrix to visualize the collineartiy between variable pairs.
+
+```{r}
+# exclude response variables
+predictors <- sp_pcoa %>% select(!matches("PCoA"))
+
+# correlations matrix only fits the numberic variables
+predictors_num <- predictors %>% select(any_of(c("Body_mean", "Tail_mean", "Ears_mean", "Hint_foot_mean", "Forearm_mean",
+                                               "Weight_mean", "Wing_span_m", "Wing_area_m2", "Wing_load_mean", "Aspect_ratio_mean", 
+                                               "Tip_shape_index_mean", "Duration_mean", "IPI_mean", "PF_mean", "HF_mean",
+                                               "LF_mean", "ST_mean", "EF_mean", "Bandwidth_mean", "MPSD_mm")))
+# calculate correlation matrix
+cor_matrix <- cor(predictors_num, use = "pairwise.complete.obs")
+
+pdf(paste0(outDIR, "Chapter8.1.4_multivar_model_corrplot.pdf"),
+    width = 15, height = 15)
+corrplot(cor_matrix, method = "number", type = "upper")
+dev.off()
+
+```
+
+# PCA of morphrlogical variables
+
+```{r}
+pca2 <- sp_pcoa %>% select(any_of(c("Body_mean", "Tail_mean", "Ears_mean", "Hint_foot_mean", "Forearm_mean", "Weight_mean"))) %>%
+                    prcomp(scale. = TRUE) # scale variables
+summary(pca2)
+
+biplot(pca2)
+
+pca2_df <- data.frame(pca2$x)[rownames(sp_pcoa),] # extract the PCA score and reorder the rows by sp_pcoa
+pca2_df <- sp_pcoa %>% select(any_of(c("Species_Name", "Key", "Common_Name", "color_species", "Genus_Group", "color_genus"))) %>%
+              cbind(pca2_df)
+pca2_df$color_species <- as.character(pca2_df$color_species)
+
+ggplot(pca2_df, aes(x = PC1, y = PC2, color = Species_Name)) +
+        geom_point(size = 3) +
+        scale_color_manual(values = setNames(pca2_df$color_species, pca2_df$Species_Name)) +
+        theme_minimal()
+```
+
+check the correlation again
+
+Collect the PC1 values into sp_pcoa
+
+```{r}
+sp_pcoa$PC1_way1 <- pca1_df$PC1
+sp_pcoa$PC1_way2 <- pca2_df$PC1
+
+# double check
+pdf(paste0(outDIR, "Chapter8.1.4_multivar_model_corrplot_withPCA.pdf"),
+    width = 15, height = 15)
+sub_plot <- sp_pcoa %>% select(any_of(c("PC1_way1", "Tail_mean", "Ears_mean", "PC1_way2",
+                                           "Wing_span_m", "Wing_area_m2", "Wing_load_mean", "Aspect_ratio_mean","Tip_shape_index_mean",
+                                           "Duration_mean", "IPI_mean", "PF_mean", "MPSD_mm", "HF_mean",
+                                           "LF_mean", "ST_mean", "EF_mean", "Bandwidth_mean"))) %>%
+                        cor(use = "pairwise.complete.obs") %>%
+                        corrplot(method = "number", type = "upper")
+dev.off()
+
+sp_pcoa$PC1_morph <- sp_pcoa$PC1_way2
+```
+
+# PGLS models
+
+With the phylogeny tree of 13 species,
+we establish PGLS model at the species level
+
+loading tree
+```{r}
+bat_tree <- read.tree(paste0(wDIR, "phylogeny/TimeTree/taxa_name_for_timetree_modi.nwk"))
+
+plot(bat_tree)
+
+# check if the species_name are identical between working df and tree
+setequal(bat_tree$tip.label, rownames(sp_pcoa))
+
+# reorder the df as in the tree
+pgls_df <- sp_pcoa[match(bat_tree$tip.label, rownames(sp_pcoa)),]
+
+identical(bat_tree$tip.label, rownames(pgls_df)) 
+```
+
+## Check the traits of variables
+
+```{r}
+# first check the phylosig in each variable
+# note: categorical variable Call_structure cannot be analysis by phylosig()
+pgls_var <- c("PC1_morph", "Duration_mean", "IPI_mean", "MPSD_mm")
+sapply(pgls_df[pgls_var], function(x) phylosig(bat_tree, x, method="lambda")$lambda)
+
+# Then check the co-phylosig between variables
+pic_data <- lapply(pgls_df[pgls_var], function(x) pic(x, bat_tree))
+cor(do.call(cbind, pic_data))
+```
+
+## models for abunCOI
+```{r}
+pgls_f <- as.formula(paste0("asv_abun_PCoA1_m2 ~ ",
+                            "PC1_morph + MPSD_mm"))
+
+pgls_rm <- phylolm(data = pgls_df,
+                     phy = bat_tree,
+                     pgls_f,
+                     model = "lambda",
+                     boot = 1000)
+
+summary(pgls_rm)
+
+pgls_f <- as.formula(paste0("asv_abun_PCoA1_m2 ~ ",
+                            "PC1_morph + MPSD_mm + Duration_mean"))
+
+pgls_rm <- phylolm(data = pgls_df,
+                     phy = bat_tree,
+                     pgls_f,
+                     model = "lambda",
+                     boot = 1000)
+
+summary(pgls_rm)
+
+pgls_f <- as.formula(paste0("asv_abun_PCoA1_m2 ~ ",
+                            "PC1_morph + MPSD_mm + IPI_mean"))
+
+pgls_rm <- phylolm(data = pgls_df,
+                     phy = bat_tree,
+                     pgls_f,
+                     model = "lambda",
+                     boot = 1000)
+
+summary(pgls_rm)
+
+pgls_f <- as.formula(paste0("asv_abun_PCoA1_m2 ~ ",
+                            "PC1_morph + MPSD_mm + Duration_mean + IPI_mean"))
+
+pgls_rm <- phylolm(data = pgls_df,
+                     phy = bat_tree,
+                     pgls_f,
+                     model = "lambda",
+                     boot = 1000)
+
+summary(pgls_rm)
+
+```
+
+## models for incid COI
+```{r}
+pgls_f <- as.formula(paste0("asv_incid_PCoA1_m2 ~ ",
+                            "PC1_morph + MPSD_mm"))
+
+pgls_rm <- phylolm(data = pgls_df,
+                     phy = bat_tree,
+                     pgls_f,
+                     model = "lambda",
+                     boot = 1000)
+
+summary(pgls_rm)
+
+pgls_f <- as.formula(paste0("asv_incid_PCoA1_m2 ~ ",
+                            "PC1_morph + MPSD_mm + Duration_mean"))
+
+pgls_rm <- phylolm(data = pgls_df,
+                     phy = bat_tree,
+                     pgls_f,
+                     model = "lambda",
+                     boot = 1000)
+
+summary(pgls_rm)
+
+pgls_f <- as.formula(paste0("asv_incid_PCoA1_m2 ~ ",
+                            "PC1_morph + MPSD_mm + IPI_mean"))
+
+pgls_rm <- phylolm(data = pgls_df,
+                     phy = bat_tree,
+                     pgls_f,
+                     model = "lambda",
+                     boot = 1000)
+
+summary(pgls_rm)
+
+pgls_f <- as.formula(paste0("asv_incid_PCoA1_m2 ~ ",
+                            "PC1_morph + MPSD_mm + Duration_mean + IPI_mean"))
+
+pgls_rm <- phylolm(data = pgls_df,
+                     phy = bat_tree,
+                     pgls_f,
+                     model = "lambda",
+                     boot = 1000)
+
+summary(pgls_rm)
+
+```
+

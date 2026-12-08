@@ -1,0 +1,671 @@
+---
+title: "Profile_visualization"
+output: html_notebook
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+Analysis diet data from 13 bat species
+This script visualize the dietary profile of 13 bat species
+
+```{r message=FALSE, warning=FALSE}
+wDIR = "C:/All_Bat_Species_metabarcoding/"
+wDIR_12_R_working = "C:/All_Bat_Species_metabarcoding/R_working_dir/"
+outDIR = "C:/All_Bat_Species_metabarcoding/R_pipeline/"
+source(paste0(wDIR, "metabarcoding_functions_20211005.R"))
+```
+
+setting up package
+```{r message=FALSE, warning=FALSE}
+library(gtools)
+library(gdata)
+library(dplyr)
+library(tidyr)
+library(tidyverse)
+library(seqinr)
+library(decontam)
+library(stringr)
+library(scales)
+library(vegan)
+library(phyloseq)
+library(microbiome)
+library(hrbrthemes)
+library(tibble)
+library(ggplot2)
+```
+
+
+Assign ASVs with new category and visualize the diet profile
+$Extract the taxa_tab & count_tab from _cated$  
+
+```{r}
+count_tab_sample_MC_rmB_Unk_tidy_check_cated_fultaxa <- read.csv(paste0(output.merge.name, "MC_rmB_Unk_tidy_check_cated.csv"), row.names = 1)
+count_tab_sample_MC_rmB_Unk_tidy_check_cated_fultaxa <- count_tab_sample_MC_rmB_Unk_tidy_check_cated_fultaxa[match(rownames(count_tab_sample_MC_rmB_Unk_tidy_check),
+                                                                                                                   rownames(count_tab_sample_MC_rmB_Unk_tidy_check_cated_fultaxa)),]
+
+
+count_tab_sample_MC_rmB_Unk_tidy_check_cated <- count_tab_sample_MC_rmB_Unk_tidy_check_cated_fultaxa %>%
+                                                          select(colnames(count_tab_sample_MC_rmB_Unk_tidy_check))
+
+taxa_tab_sample_MC_rmB_Unk_tidy_check_cated <- count_tab_sample_MC_rmB_Unk_tidy_check_cated_fultaxa %>%
+                                                          select(!colnames(count_tab_sample_MC_rmB_Unk_tidy_check))
+
+metadata_sample_MC_rmB_Unk_tidy_check_cated <- metadata_sample_MC_rmB_Unk_tidy_check
+
+# output 
+write.csv(count_tab_sample_MC_rmB_Unk_tidy_check_cated, paste0(output.count.name, "MC_rmB_Unk_tidy_check_cated.csv"), row.names = T)
+write.csv(taxa_tab_sample_MC_rmB_Unk_tidy_check_cated, paste0(output.taxa.name, "MC_rmB_Unk_tidy_check_cated.csv"), row.names = T)
+write.csv(metadata_sample_MC_rmB_Unk_tidy_check_cated, paste0(output.metadata.name, "MC_rmB_Unk_tidy_check_cated.csv"), row.names = T)
+
+# write out fasta file of kept asv
+ASV_fas <- fas[fas.name%in%rownames(taxa_tab_sample_MC_rmB_Unk_tidy_check_cated)] # fas for kept asv
+write.fasta(ASV_fas, names=names(ASV_fas), file.out=paste0(output.fas.name, "kept_ASV.fas"))
+```
+
+$Establish Phyloseq$  
+```{r}
+OTU <- otu_table(count_tab_sample_MC_rmB_Unk_tidy_check_cated, taxa_are_rows = T)
+samples <- sample_data(metadata_sample_MC_rmB_Unk_tidy_check_cated)
+
+taxa_tab_sample_MC_rmB_Unk_tidy_check_cated_clean <- taxa_tab_sample_MC_rmB_Unk_tidy_check_cated %>%
+                                                                          select(c("Domain", "Phylum", "Class", "New_Order", "Family", "Genus", "Species")) %>%
+                                                                          rename("Order" = "New_Order")
+
+TAX <- tax_table(as.matrix(taxa_tab_sample_MC_rmB_Unk_tidy_check_cated_clean))
+
+phy_cated <- phyloseq(OTU, TAX, samples)
+
+# save this for later analysis
+saveRDS(phy_cated, paste0(outDIR, "Phyloseq_MC_rmB_Unk_tidy_check_cated.rds"))
+
+merge_tab_cated <- count_tab_cated
+merge_tab_cated$hit_IDcheck <- rowSums(merge_tab_cated)
+
+merge_tab_cated <- merge.count.taxa(merge_tab_cated, taxa_tab_cated, "ASV")
+merge_tab_cated <- merge_tab_cated[mixedorder(rownames(merge_tab_cated)), ]
+
+write.csv(merge_tab_cated, paste0(output.merge.name, "MC_rmB_Unk_tidy_check_cated_cated.csv"), row.names = T)
+```
+
+#Preparation
+
+```{r}
+phy_RRA <- phy_cated
+
+species_level <- unique(metadata_IDcheck$Species_Name) 
+species_list <- sample_list(metadata_IDcheck, "Species_Name", species_level, paste0(outDIR, "Species_list_MC_rmB_Unk_tidy_check_cated_IDcheck.rds"))
+
+# sample_info <- metadata_sample_MC_rmB_Unk_tidy_check_cated %>% rownames_to_column(var = "sample_ID")
+sample_info <- metadata_IDcheck %>% rownames_to_column(var = "sample_ID")
+
+# variable set
+k <- c("Domain", "Phylum", "Class", "Order", "Family", "Genus", "Species")[4]
+```
+
+The cat_count_table needed for both RRA & wPOO 
+
+```{r}
+# a). category count table (cat_count_table) at each taxonomy level
+cat_count_table_name <- paste0(outDIR, "Cat_count_table_MC_rmB_Unk_tidy_check_cated_IDcheck_", k, ".csv")
+cat_count_tab <- taxa_count_tab(phy_RRA, k)
+cat_count_tab$hit_number <- rowSums(cat_count_tab)
+write.csv(cat_count_tab, cat_count_table_name, row.names = T)
+
+cat_order <- row.names(cat_count_tab) %>% as.matrix()
+colnames(cat_order) <- "Order"
+```
+
+# RRA processing 
+
+```{r}
+# b). add proportion into cat_count_table
+cat_count_tab_prop <- prop.table(as.matrix(cat_count_tab), margin=2) * 100
+write.csv(cat_count_tab_prop, paste0(outDIR, "Cat_prop_table_MC_rmB_Unk_tidy_check_cated_IDcheck_", k, "_RRA.csv"), row.names = T)
+
+# c). summarize RRA by species
+rra_cat <- aggr_loc_time(species_level, species_list, cat_count_tab_prop)
+write.csv(rra_cat, paste0(outDIR, "Cat_summ_species_group_MC_rmB_Unk_tidy_check_cated_IDcheck_", k, "_RRA.csv"), row.names = T)
+
+# d). order sample level by RRA within species group
+rra_cat_sample_level <- sample_level(rra_cat, species_level, species_list, cat_count_tab_prop)
+saveRDS(rra_cat_sample_level, paste0(outDIR, "Cat_sample_level_MC_rmB_Unk_tidy_check_cated_IDcheck_", k, "_RRA.csv"))
+
+# e). generate data.frame for plot -barchart
+rra_indi_df <- plot_sample_taxa_df(cat_count_tab, "sample_ID", sample_info, rra_cat_sample_level, cat_order)
+
+# f). add color
+# assign color manually to each unique taxa, read in the color_tab
+rra_color_table <- read.csv(paste0(outDIR, "New_Cate_Color.csv"))
+# the order of the taxa should be the same as in rra_cat
+rra_manual_order <- rra_color_table$taxa
+rra_color_table <- rra_color_table[match(rownames(rra_cat), rra_color_table$taxa),]
+```
+
+##**a. Bar plot for RRA**  
+
+```{r}
+# g). RRA plot
+plot_table <- rra_indi_df
+plot_y_lab <- "% Relative read abundance"
+data_type <- "RRA"
+plot_title <- paste0("COI")
+bar_face <- "plain"
+pdf.name <- paste0(outDIR, "Chapter4_MC_rmB_Unk_tidy_check_cated_IDcheck_individual_bar_", k, "_RRA.pdf")
+color_input <- rra_color_table$color
+
+
+p.bar<-ggplot(plot_table, aes(x=Sample, y=Reads, fill=Major_Taxa)) +
+  theme_bw()+
+  theme(axis.text.x=element_text(angle=90, vjust=0.5),
+        legend.title=element_blank(),
+        legend.text = element_text(face = bar_face))+
+  geom_bar(width=0.82, stat="identity", position="fill") +
+  scale_fill_manual(values=color_input)+
+  scale_y_continuous(labels = scales::percent_format(), expand = c(0.005, 0.005))+
+  labs(x="Samples", y=plot_y_lab, title=plot_title) 
+
+pdf(file = pdf.name, width = 50, height = 10) # 12S: 17x9; # COI: 18x9
+p.bar
+dev.off()
+```
+
+##**a2. Bar plot for RRA for each Genus**  
+
+```{r}
+# extract smapleID under certain Genus
+
+# Hipposideros
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Hipposideros armiger", 
+                                                             "Hipposideros gentilis"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+rra_indi_df_genus <- rra_indi_df %>% filter(Sample %in% sampleID_genus)
+
+genus_name <- "Hipposideros"
+
+# Rhinolophus
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Rhinolophus affinis", 
+                                                             "Rhinolophus sinicus", 
+                                                             "Rhinolophus pusillus"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+rra_indi_df_genus <- rra_indi_df %>% filter(Sample %in% sampleID_genus)
+
+genus_name <- "Rhinolophus"
+
+# Miniopterus
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Miniopterus pusillus", 
+                                                             "Miniopterus magnater", 
+                                                             "Miniopterus fuliginosus"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+rra_indi_df_genus <- rra_indi_df %>% filter(Sample %in% sampleID_genus)
+
+genus_name <- "Miniopterus"
+
+# Myotis
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Myotis horsfieldii", 
+                                                             "Myotis pilosus", 
+                                                             "Myotis chinensis"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+rra_indi_df_genus <- rra_indi_df %>% filter(Sample %in% sampleID_genus)
+
+genus_name <- "Myotis"
+
+# Tylonycteris
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Tylonycteris fulvida"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+rra_indi_df_genus <- rra_indi_df %>% filter(Sample %in% sampleID_genus)
+
+genus_name <- "Tylonycteris"
+
+# Pipistrellus
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Pipistrellus abramus"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+rra_indi_df_genus <- rra_indi_df %>% filter(Sample %in% sampleID_genus)
+
+genus_name <- "Pipistrellus"
+
+
+# g). RRA plot
+plot_table <- rra_indi_df_genus
+plot_y_lab <- "% Relative read abundance"
+data_type <- "RRA"
+plot_title <- paste0(genus_name)
+bar_face <- "plain"
+pdf.name <- paste0(outDIR, "Chapter4_MC_rmB_Unk_tidy_check_cated_IDcheck_individual_bar_", k, "_RRA_", genus_name, ".pdf")
+color_input <- rra_color_table$color
+
+
+p.bar<-ggplot(plot_table, aes(x=Sample, y=Reads, fill=Major_Taxa)) +
+  theme_bw()+
+  theme(axis.text.x=element_text(angle=90, vjust=0.5),
+        legend.title=element_blank(),
+        legend.text = element_text(face = bar_face))+
+  geom_bar(width=0.82, stat="identity", position="fill") +
+  scale_fill_manual(values=color_input)+
+  scale_y_continuous(labels = scales::percent_format(), expand = c(0.005, 0.005))+
+  labs(x="Samples", y=plot_y_lab, title=plot_title) 
+
+pdf(file = pdf.name, width = 25, height = 10) 
+p.bar
+dev.off()
+
+
+```
+
+##**b. pie charts for RRA**  
+
+```{r}
+# pie chart data.frame
+pie_df_rra <- gen_pie_color_df(rra_cat, cat_order, rra_color_table)
+
+# h). RRA pie plot
+pie_df <- pie_df_rra
+pie_color <- rra_color_table$color
+data_type <- "RRA"
+marker <- ""
+taxa_level <- rra_manual_order
+pie_title <- paste0("% Relative read abundance of ", marker)
+
+pie_pdf_name <- paste0(outDIR, "Chapter4_MC_rmB_Unk_tidy_check_cated_IDcheck_pie_", k, "_RRA.pdf")
+# text_face <- "italic"
+
+pie_df$taxa <- factor(pie_df$taxa, levels = taxa_level)
+pie_df <- pie_df[order(pie_df$taxa),]
+pie_df$lab.ypos= 100-(cumsum(pie_df$value) - 0.5*pie_df$value)
+
+pie_gp <- ggplot(pie_df, aes(x = "", y = value, fill = taxa)) +
+              geom_bar(width = 1, stat = "identity", color = "white", size = 0.2) +
+              coord_polar("y", start = 0) +
+              geom_text(aes(y = lab.ypos, label = ifelse(value > 1, paste0(round(value,1),"%"), ""), x = 1.35), color = "black", size = 3) +
+              scale_fill_manual(values = pie_df$color) +
+              theme_void()+
+              theme(legend.text = element_text(size = 8), legend.title = element_blank(),
+                    legend.key.size = unit(0.5, "cm"),
+                    plot.title = element_text(hjust = 0.5)) +
+              labs(title = pie_title)
+
+pdf(file = pie_pdf_name, width = 14, height = 6)
+pie_gp
+dev.off()
+
+```
+
+
+##**b2. pie charts for RRA for each genus**  
+
+```{r}
+
+# extract smapleID under certain Genus
+
+# Hipposideros
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Hipposideros armiger",
+                                                             "Hipposideros gentilis"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+genus_name <- "Hipposideros"
+
+
+# Rhinolophus
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Rhinolophus affinis", 
+                                                             "Rhinolophus sinicus", 
+                                                             "Rhinolophus pusillus"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+genus_name <- "Rhinolophus"
+
+# Miniopterus
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Miniopterus pusillus", 
+                                                             "Miniopterus magnater", 
+                                                             "Miniopterus fuliginosus"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+genus_name <- "Miniopterus"
+
+# Myotis
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Myotis horsfieldii", 
+                                                             "Myotis pilosus", 
+                                                             "Myotis chinensis"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+genus_name <- "Myotis"
+
+# Tylonycteris
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Tylonycteris fulvida"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+genus_name <- "Tylonycteris"
+
+# Pipistrellus
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Pipistrellus abramus"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+genus_name <- "Pipistrellus"
+
+
+# pie chart data.frame
+rra_cat_genus <- as.data.frame(cat_count_tab_prop) %>% select(all_of(sampleID_genus)) %>% as.matrix()
+rra_cat_genus <- aggr_loc_time(species_level, species_list, rra_cat_genus)
+
+write.csv(rra_cat_genus, paste0(outDIR, "Cat_summ_species_group_MC_rmB_Unk_tidy_check_cated_IDcheck_Order_RRA_", genus_name, ".csv"), row.names = T)
+
+pie_df_rra_genus <- gen_pie_color_df(rra_cat_genus, cat_order, rra_color_table)
+
+# h). RRA pie plot
+pie_df <- pie_df_rra_genus
+pie_color <- rra_color_table$color
+data_type <- "RRA"
+marker <- ""
+taxa_level <- rra_manual_order
+pie_title <- paste0("% Relative read abundance of ", marker)
+
+pie_pdf_name <- paste0(outDIR, "Chapter4_MC_rmB_Unk_tidy_check_cated_IDcheck_pie_Order_Genus_", genus_name, "_RRA.pdf")
+# text_face <- "italic"
+
+pie_df$taxa <- factor(pie_df$taxa, levels = taxa_level)
+pie_df <- pie_df[order(pie_df$taxa),]
+pie_df$lab.ypos= 100-(cumsum(pie_df$value) - 0.5*pie_df$value)
+
+pie_gp <- ggplot(pie_df, aes(x = "", y = value, fill = taxa)) +
+              geom_bar(width = 1, stat = "identity", color = "white", size = 0.2) +
+              coord_polar("y", start = 0) +
+              geom_text(aes(y = lab.ypos, label = ifelse(value > 1, paste0(round(value,1),"%"), ""), x = 1.35), color = "black", size = 3) +
+              scale_fill_manual(values = pie_df$color) +
+              theme_void()+
+              theme(legend.text = element_text(size = 8), legend.title = element_blank(),
+                    legend.key.size = unit(0.5, "cm"),
+                    plot.title = element_text(hjust = 0.5)) +
+              labs(title = pie_title)
+
+pdf(file = pie_pdf_name, width = 14, height = 6)
+pie_gp
+dev.off()
+```
+
+#wPOO processing
+
+```{r}
+# b). add occurance into cat_count_table
+cat_count_tab_occur <- read_to_occur(cat_count_tab)
+write.csv(cat_count_tab_occur, paste0(outDIR, "Cat_occur_MC_rmB_Unk_tidy_check_cated_IDcheck_individual_bar_", k, "_occur.csv"), row.names = T)
+
+# c). summarize frequence of occurrence (FOO) by species
+foo_cat <- aggr_loc_time_foo(species_level, species_list, cat_count_tab_occur)
+write.csv(foo_cat, paste0(outDIR, "Cat_summ_species_group_MC_rmB_Unk_tidy_check_cated_IDcheck_", k, "_FOO.csv"), row.names = T)
+
+# d). wPOO: weighted percentage of occurrence by sample
+cat_count_tab_occur_wt <- prop.table(as.matrix(cat_count_tab_occur), margin = 2) * 100
+write.csv(cat_count_tab_occur_wt, paste0(outDIR, "Cat_occur_wt_MC_rmB_Unk_tidy_check_cated_IDcheck_individual_bar_", k, "_wPOO.csv"), row.names = T)
+
+# e). summarize frequence of wPOO by species
+wpoo_cat <- aggr_loc_time(species_level, species_list, cat_count_tab_occur_wt)
+write.csv(wpoo_cat, paste0(outDIR, "Cat_wt_species_group_MC_rmB_Unk_tidy_check_cated_IDcheck_", k, "_wPOO.csv"), row.names = T)
+
+# f). order sample level by wPOO within species group
+wpoo_cat_sample_level <- sample_level(wpoo_cat, species_level, species_list, cat_count_tab_occur_wt)
+saveRDS(wpoo_cat_sample_level, paste0(outDIR, "Cat_sample_level_MC_rmB_Unk_tidy_check_cated_IDcheck_", k, "_wPOO.rds"))
+
+# g). generate data.frame for plot -barchart
+wpoo_indi_df <- plot_sample_taxa_df(cat_count_tab_occur, "sample_ID", sample_info, wpoo_cat_sample_level, cat_order)
+
+# h). add color
+# assign color manually to each unique taxa, read in the color_tab
+wpoo_color_table <- read.csv(paste0(outDIR, "New_Cate_Color.csv"))
+# the sequnce of the taxa should be the same as in rra_cat
+wpoo_manual_order <- wpoo_color_table$taxa
+wpoo_color_table <- wpoo_color_table[match(rownames(wpoo_cat), wpoo_color_table$taxa),]
+```
+
+##**a. Bar plot for wPOO**  
+
+```{r}
+# i). wPOO plot
+plot_table <- wpoo_indi_df
+plot_y_lab <- "% Occurrence (weighted)"
+data_type <- "wPOO"
+plot_title <- paste0("level = ", k)
+bar_face <- "plain"
+pdf.name <- paste0(outDIR, "Chapter4_MC_rmB_Unk_tidy_check_cated_IDcheck_individual_bar_", k, "_wPOO.pdf")
+color_input <- wpoo_color_table$color
+
+
+p.bar<-ggplot(plot_table, aes(x=Sample, y=Reads, fill=Major_Taxa)) +
+  theme_bw()+
+  theme(axis.text.x=element_text(angle=90, vjust=0.5),
+        legend.title=element_blank(),
+        legend.text = element_text(face = bar_face))+
+  geom_bar(width=0.82, stat="identity", position="fill") +
+  scale_fill_manual(values=color_input)+
+  scale_y_continuous(labels = scales::percent_format(), expand = c(0.005, 0.005))+
+  labs(x="Samples", y=plot_y_lab, title=plot_title) 
+
+pdf(file = pdf.name, width = 50, height = 10) # 12S: 17x9; # COI: 18x9
+p.bar
+dev.off()
+```
+
+##**a2. Bar plot for wPOO for each Genus**  
+
+```{r}
+# extract smapleID under certain Genus
+
+# Hipposideros
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Hipposideros armiger", 
+                                                             "Hipposideros gentilis"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+wpoo_indi_df_genus <- wpoo_indi_df %>% filter(Sample %in% sampleID_genus)
+
+genus_name <- "Hipposideros"
+
+# Rhinolophus
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Rhinolophus affinis", 
+                                                             "Rhinolophus sinicus", 
+                                                             "Rhinolophus pusillus"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+wpoo_indi_df_genus <- wpoo_indi_df %>% filter(Sample %in% sampleID_genus)
+
+genus_name <- "Rhinolophus"
+
+# Miniopterus
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Miniopterus pusillus", 
+                                                             "Miniopterus magnater", 
+                                                             "Miniopterus fuliginosus"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+wpoo_indi_df_genus <- wpoo_indi_df %>% filter(Sample %in% sampleID_genus)
+
+genus_name <- "Miniopterus"
+
+# Myotis
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Myotis horsfieldii", 
+                                                             "Myotis pilosus", 
+                                                             "Myotis chinensis"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+wpoo_indi_df_genus <- wpoo_indi_df %>% filter(Sample %in% sampleID_genus)
+
+genus_name <- "Myotis"
+
+# Tylonycteris
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Tylonycteris fulvida"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+wpoo_indi_df_genus <- wpoo_indi_df %>% filter(Sample %in% sampleID_genus)
+
+genus_name <- "Tylonycteris"
+
+# Pipistrellus
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Pipistrellus abramus"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+wpoo_indi_df_genus <- wpoo_indi_df %>% filter(Sample %in% sampleID_genus)
+
+genus_name <- "Pipistrellus"
+
+
+
+# i). wPOO plot
+plot_table <- wpoo_indi_df_genus
+plot_y_lab <- "% Occurrence (weighted)"
+data_type <- "wPOO"
+plot_title <- paste0("level = ", k)
+bar_face <- "plain"
+pdf.name <- paste0(outDIR, "Chapter4_MC_rmB_Unk_tidy_check_cated_IDcheck_individual_bar_", k, "_wPOO_", genus_name, ".pdf")
+color_input <- wpoo_color_table$color
+
+
+p.bar<-ggplot(plot_table, aes(x=Sample, y=Reads, fill=Major_Taxa)) +
+  theme_bw()+
+  theme(axis.text.x=element_text(angle=90, vjust=0.5),
+        legend.title=element_blank(),
+        legend.text = element_text(face = bar_face))+
+  geom_bar(width=0.82, stat="identity", position="fill") +
+  scale_fill_manual(values=color_input)+
+  scale_y_continuous(labels = scales::percent_format(), expand = c(0.005, 0.005))+
+  labs(x="Samples", y=plot_y_lab, title=plot_title) 
+
+pdf(file = pdf.name, width = 25, height = 10)
+p.bar
+dev.off()
+
+
+```
+
+
+##**b. pie charts for wPOO**  
+
+```{r}
+# pie chart data.frame
+pie_df_wpoo <- gen_pie_color_df(wpoo_cat, cat_order, wpoo_color_table)
+
+# j). wPOO pie plot
+pie_df <- pie_df_wpoo
+pie_color <- wpoo_color_table$color
+data_type <- "wPOO"
+marker <- "COI"
+taxa_level <- wpoo_manual_order
+pie_title <- paste0("% Percentage of occurrence (weighted) of ", marker)
+
+pie_pdf_name <- paste0(outDIR, "Chapter4_MC_rmB_Unk_tidy_check_cated_IDcheck_pie_", k, "_wPOO.pdf")
+# text_face <- "italic"
+
+pie_df$taxa <- factor(pie_df$taxa, levels = taxa_level)
+pie_df <- pie_df[order(pie_df$taxa),]
+pie_df$lab.ypos= 100-(cumsum(pie_df$value) - 0.5*pie_df$value)
+
+pie_gp <- ggplot(pie_df, aes(x = "", y = value, fill = taxa)) +
+              geom_bar(width = 1, stat = "identity", color = "white", size = 0.2) +
+              coord_polar("y", start = 0) +
+              geom_text(aes(y = lab.ypos, label = ifelse(value > 1, paste0(round(value,1),"%"), ""), x = 1.35),
+                        color = "black", size=3)+
+              scale_fill_manual(values = pie_df$color) +
+              theme_void()+
+              theme(legend.text = element_text(size = 8), legend.title = element_blank(),
+                    legend.key.size = unit(0.5, "cm"),
+                    plot.title = element_text(hjust = 0.5)) +
+              labs(title = pie_title)
+
+pdf(file = pie_pdf_name, width = 14, height = 6)
+pie_gp
+dev.off()
+
+```
+
+##**b2. pie charts for wPOO for each genus**  
+
+```{r}
+# extract smapleID under certain Genus
+
+# Hipposideros
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Hipposideros armiger",
+                                                             "Hipposideros gentilis"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+genus_name <- "Hipposideros"
+
+
+# Rhinolophus
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Rhinolophus affinis", 
+                                                             "Rhinolophus sinicus", 
+                                                             "Rhinolophus pusillus"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+genus_name <- "Rhinolophus"
+
+# Miniopterus
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Miniopterus pusillus", 
+                                                             "Miniopterus magnater", 
+                                                             "Miniopterus fuliginosus"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+genus_name <- "Miniopterus"
+
+# Myotis
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Myotis horsfieldii", 
+                                                             "Myotis pilosus", 
+                                                             "Myotis chinensis"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+genus_name <- "Myotis"
+
+# Tylonycteris
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Tylonycteris fulvida"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+genus_name <- "Tylonycteris"
+
+# Pipistrellus
+sampleID_genus <- sample_info %>% filter(Species_Name %in% c("Pipistrellus abramus"))
+sampleID_genus <- sampleID_genus$sample_ID
+
+genus_name <- "Pipistrellus"
+
+
+# pie chart data.frame
+wpoo_cat_genus <- as.data.frame(cat_count_tab_occur_wt) %>% select(all_of(sampleID_genus)) %>% as.matrix()
+wpoo_cat_genus <- aggr_loc_time(species_level, species_list, wpoo_cat_genus)
+
+write.csv(wpoo_cat_genus, paste0(outDIR, "Cat_wt_species_group_MC_rmB_Unk_tidy_check_cated_IDcheck_Order_wPOO_", genus_name, ".csv"), row.names = T)
+
+pie_df_wpoo_genus <- gen_pie_color_df(wpoo_cat_genus, cat_order, wpoo_color_table)
+
+# j). wPOO pie plot
+pie_df <- pie_df_wpoo_genus
+pie_color <- wpoo_color_table$color
+data_type <- "wPOO"
+marker <- ""
+taxa_level <- wpoo_manual_order
+pie_title <- paste0("% Percentage of occurrence (weighted) of ", marker)
+
+pie_pdf_name <- paste0(outDIR, "Chapter4_MC_rmB_Unk_tidy_check_cated_IDcheck_pie_Order_Genus_", genus_name, "_wPOO.pdf")
+# text_face <- "italic"
+
+pie_df$taxa <- factor(pie_df$taxa, levels = taxa_level)
+pie_df <- pie_df[order(pie_df$taxa),]
+pie_df$lab.ypos= 100-(cumsum(pie_df$value) - 0.5*pie_df$value)
+
+pie_gp <- ggplot(pie_df, aes(x = "", y = value, fill = taxa)) +
+              geom_bar(width = 1, stat = "identity", color = "white", size = 0.2) +
+              coord_polar("y", start = 0) +
+              geom_text(aes(y = lab.ypos, label = ifelse(value > 1, paste0(round(value,1),"%"), ""), x = 1.35),
+                        color = "black", size=3)+
+              scale_fill_manual(values = pie_df$color) +
+              theme_void()+
+              theme(legend.text = element_text(size = 8), legend.title = element_blank(),
+                    legend.key.size = unit(0.5, "cm"),
+                    plot.title = element_text(hjust = 0.5)) +
+              labs(title = pie_title)
+
+pdf(file = pie_pdf_name, width = 14, height = 6)
+pie_gp
+dev.off()
+
+```
+

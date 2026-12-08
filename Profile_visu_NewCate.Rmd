@@ -1,0 +1,370 @@
+---
+title: "Profile_visu_NewCate"
+output: html_notebook
+---
+In order to improve the details of profile visualization plots, 
+here generate taxa category.
+See main text for generation details.
+
+setting up package
+```{r message=FALSE, warning=FALSE}
+library(dplyr)
+library(tidyr)
+library(tidyverse)
+library(seqinr)
+library(stringr)
+library(vegan)
+library(tibble)
+```
+
+# global variables
+```{r}
+Species_Name_level <- c("Hipposideros armiger", "Hipposideros gentilis", 
+                        "Rhinolophus affinis", "Rhinolophus sinicus", "Rhinolophus pusillus",
+                        "Tylonycteris fulvida", "Pipistrellus abramus", 
+                        "Miniopterus pusillus", "Miniopterus magnater", "Miniopterus fuliginosus",
+                        "Myotis horsfieldii", "Myotis pilosus", "Myotis chinensis")
+sp_key_level <- c("HLB", "PLB", "IHB", "CHB", "LHB", "LBB", "JP",
+                  "LBW", "GBW", "CBW", "HM", "RB", "CM")
+```
+
+# NewCate assign
+assign NewCate within each bat species
+```{r}
+for (i in 1:length(sp_key_level)) {
+
+  curr_key <- sp_key_level[i]
+  curr_species <- Species_Name_level[i]
+  
+  ## setting input tables
+  merge_tab <- read.csv(paste0(outDIR, "Merged_CountTaxatab_ASVs_Combined_MC_rmB_Unk_tidy_check_cated_IDcheck_",
+                               curr_key, ".csv"), row.names = 1, header = T, na.strings = c("", "NA", "Unknown"))
+
+  file_name1 <- paste0(outDIR, "Merged_CountTaxatab_IDcheck_", curr_key, "_NewCate.csv")
+  file_name2 <- paste0(outDIR, "NewCate_IDcheck_", curr_key, ".csv")
+  file_name3 <- curr_species
+  
+  count_tab <- merge_tab %>% select(starts_with(curr_key))
+  count_tab_pro <- prop.table(as.matrix(count_tab), margin = 2) * 100
+  count_tab_pro <- data.frame(count_tab_pro)
+  
+  # thresholds
+  abundance_threshold <- 0
+  confi_threshold <- 0.7
+  
+  # assign new cate
+  merge_tab$New_Order <- merge_tab$Class
+  
+  merge_tab <- merge_tab %>% mutate(New_Order = if_else(Order_confi > confi_threshold, Order, Class))
+  
+  # Family abundance > abundance_threshold
+  #       confidance score > confi_threshold
+  f_list <- c()
+  for (family in unique(merge_tab$Family)) {
+    f_tab <- merge_tab %>% filter(Family == family, Family_confi > confi_threshold)
+    f_abun_tab <- count_tab_pro %>% filter(rownames(.) %in% rownames(f_tab))
+    f_abun <- mean(colSums(f_abun_tab))
+    if (f_abun > abundance_threshold) {
+      f_list <- append(f_list, family)
+    }
+  }
+  
+  for (upfamily in f_list) {
+    Order_name <- merge_tab %>% filter(Family==upfamily)
+    Order_name <- unique(Order_name$Order)
+    New_order_name <- paste0(Order_name, "(F_", upfamily, ")")
+    merge_tab <- merge_tab %>% mutate(New_Order = if_else(Family == upfamily & Family_confi>confi_threshold, New_order_name, New_Order))
+  }
+  
+  # Genus abundance > abundance_threshold
+  #       confidance score > confi_threshold
+  f_g_full_list <- merge_tab %>% filter(Family %in% f_list)
+  g_list <- c()
+  for (genus in unique(f_g_full_list$Genus)) {
+    g_tab <- merge_tab %>% filter(Genus == genus, Genus_confi > confi_threshold)
+    g_abun_tab <- count_tab_pro %>% filter(rownames(.) %in% rownames(g_tab))
+    g_abun <- mean(colSums(g_abun_tab))
+    if (g_abun > abundance_threshold) {
+      g_list <- append(g_list, genus)
+    }
+  }
+  
+  for (upgenus in g_list) {
+    Order_name <- merge_tab %>% filter(Genus==upgenus)
+    Order_name <- unique(Order_name$Order)
+    New_order_name <- paste0(Order_name, "(G_", upgenus, ")")
+    merge_tab <- merge_tab %>% mutate(New_Order = if_else(Genus == upgenus & Genus_confi>confi_threshold, New_order_name, New_Order))
+  }
+  
+  # Species abundance > abundance_threshold
+  #       confidance score > confi_threshold
+  f_g_s_full_list <- merge_tab %>% filter(Genus %in% g_list)
+  s_list <- c()
+  for (species in unique(f_g_s_full_list$Species)) {
+    s_tab <- merge_tab %>% filter(Species == species, Species_confi > confi_threshold)
+    s_abun_tab <- count_tab_pro %>% filter(rownames(.) %in% rownames(s_tab))
+    s_abun <- mean(colSums(s_abun_tab))
+    if (s_abun > abundance_threshold) {
+      s_list <- append(s_list, species)
+    }
+  }
+  
+  for (upspecies in s_list) {
+    Order_name <- merge_tab %>% filter(Species==upspecies)
+    Order_name <- unique(Order_name$Order)
+    New_order_name <- paste0(Order_name, "(", upspecies, ")")
+    merge_tab <- merge_tab %>% mutate(New_Order = if_else(Species == upspecies & Species_confi>confi_threshold, New_order_name, New_Order))
+  }
+  
+  # Now, we have to group taxa into higher level of taxo, if the abundance is lower than abundance_threshold
+  
+  merge_tab$New_Order_Abundance <- 0
+  
+  for (new_order in unique(merge_tab$New_Order)) {
+    new_order_abundance <- merge_tab %>% filter(New_Order == new_order)
+    curr_ct_pro <- count_tab_pro %>% filter(rownames(.) %in% rownames(new_order_abundance))
+    new_order_abundance <- mean(colSums(curr_ct_pro))
+    
+    merge_tab <- merge_tab %>% mutate(New_Order_Abundance = if_else(New_Order == new_order, new_order_abundance, New_Order_Abundance))
+  }
+  
+  # Anneal Genus to Family
+  g_new_order_list <- unique(merge_tab$New_Order)[grep(paste0("G_"), unique(merge_tab$New_Order))]
+  
+  for (item in g_new_order_list) {
+    item_info <- merge_tab %>% filter(New_Order == item)
+    curr_ct_pro <- count_tab_pro %>% filter(rownames(.) %in% rownames(item_info))
+    item_abundance <- mean(colSums(curr_ct_pro))
+    if ( !(item_abundance > abundance_threshold) ) {
+      anneal_name <- paste0(unique(item_info$Order), "(F_", unique(item_info$Family), ")")
+      merge_tab <- merge_tab %>% mutate(New_Order = if_else(New_Order == item, anneal_name, New_Order))
+    }
+  }
+  
+              # recalculate the abundance
+  for (new_order in unique(merge_tab$New_Order)) {
+    new_order_abundance <- merge_tab %>% filter(New_Order == new_order)
+    curr_ct_pro <- count_tab_pro %>% filter(rownames(.) %in% rownames(new_order_abundance))
+    new_order_abundance <- mean(colSums(curr_ct_pro))
+    
+    merge_tab <- merge_tab %>% mutate(New_Order_Abundance = if_else(New_Order == new_order, new_order_abundance, New_Order_Abundance))
+  }
+  
+  
+  # Anneal Family to Order
+  f_new_order_list <- unique(merge_tab$New_Order)[grep(paste0("F_"), unique(merge_tab$New_Order))]
+  
+  for (item in f_new_order_list) {
+    item_info <- merge_tab %>% filter(New_Order == item)
+    curr_ct_pro <- count_tab_pro %>% filter(rownames(.) %in% rownames(item_info))
+    item_abundance <- mean(colSums(curr_ct_pro))
+    if ( !(item_abundance > abundance_threshold) ) {
+      anneal_name <- paste0(unique(item_info$Order))
+      merge_tab <- merge_tab %>% mutate(New_Order = if_else(New_Order == item, anneal_name, New_Order))
+    }
+  }
+  
+              # recalculate the abundance
+  for (new_order in unique(merge_tab$New_Order)) {
+    new_order_abundance <- merge_tab %>% filter(New_Order == new_order)
+    curr_ct_pro <- count_tab_pro %>% filter(rownames(.) %in% rownames(new_order_abundance))
+    new_order_abundance <- mean(colSums(curr_ct_pro))
+    
+    merge_tab <- merge_tab %>% mutate(New_Order_Abundance = if_else(New_Order == new_order, new_order_abundance, New_Order_Abundance))
+  }
+  
+  write.csv(merge_tab, file_name1, row.names = T)
+  
+  
+  # unique cate with abundance
+  sp_items <- merge_tab %>%
+    select(New_Order, New_Order_Abundance) %>%
+    unique()
+  colnames(sp_items) <- c("New_Order", file_name3)
+  
+  
+  write.csv(sp_items, file_name2, row.names = T)
+}
+
+```
+
+## TaxaCate_Species
+Combine tables for species-level abundance taxa table
+```{r}
+all_cate_df <- read.csv(paste0(outDIR,
+                               "NewCate_IDcheck_",
+                               "HLB", ".csv"), row.names = 1) %>%
+  remove_rownames()
+
+for (i in 2:length(sp_key_level)) {
+  curr_sp_key <- sp_key_level[i]
+  
+  # read in file
+  curr_cate_df <- read.csv(paste0(outDIR,
+                                  "NewCate_IDcheck_",
+                                  curr_sp_key, ".csv"), row.names = 1) %>%
+    remove_rownames()
+  
+  all_cate_df <- all_cate_df %>%
+    full_join(curr_cate_df, by = "New_Order")
+}
+
+# replace NA into 0
+all_cate_df[is.na(all_cate_df)] <- 0
+all_cate_df <- all_cate_df %>%
+  arrange(New_Order)
+
+write.csv(all_cate_df,
+          paste0(outDIR,
+                 "NewCate_AllSpecies.csv"),
+          row.names = F)
+
+```
+
+## Record the assignment from ASvs to NewCate
+```{r}
+asv_reflx <- read.csv(paste0(outDIR,
+                               "Merged_CountTaxatab_IDcheck_",
+                               "HLB", "_NewCate.csv"), row.names = 1) %>%
+  rownames_to_column("ASV_ID") %>%
+  select(c("ASV_ID", "New_Order"))
+
+sp_key_level <- c("HLB", "PLB", "IHB", "CHB", "LHB", "LBB", "JP",
+                  "LBW", "GBW", "CBW", "HM", "RB", "CM")
+
+for (i in 2:length(sp_key_level)) {
+  curr_sp_key <- sp_key_level[i]
+  
+  # read in file
+  curr_cate_df <- read.csv(paste0(outDIR,
+                                  "Merged_CountTaxatab_IDcheck_",
+                                  curr_sp_key, "_NewCate.csv"), row.names = 1) %>%
+    rownames_to_column("ASV_ID") %>%
+    select(c("ASV_ID", "New_Order"))
+  
+  asv_reflx <- asv_reflx %>%
+    full_join(curr_cate_df, by = "ASV_ID")
+}
+
+# deal with multi hits
+get_longest <- function(row) {
+  row_clean <- row[!is.na(row)]
+
+  if(length(row_clean) == 0) return(NA_character_)
+  return(row_clean[which.max(nchar(row_clean))])
+}
+
+asv_reflx <- asv_reflx %>% column_to_rownames("ASV_ID")
+asv_reflx$Long <- apply(asv_reflx, 1, get_longest)
+
+asv_reflx <- asv_reflx %>% select("Long") %>% rownames_to_column("ASV_ID")
+colnames(asv_reflx) <- c("ASV_ID", "New_Order")
+
+setdiff(unique(all_cate_df$New_Order), unique(asv_reflx$New_Order))
+
+write.csv(asv_reflx,
+          paste0(outDIR,
+                 "ASV_NewCate_reflx.csv"),
+          row.names = F)
+
+tt <- read.csv(paste0(outDIR, "Taxatab_Combined_MC_rmB_Unk_tidy_check_cated_IDcheck.csv"),
+               row.names = 1) %>%
+  rownames_to_column("ASV_ID") %>%
+  select(!c("New_Order", "New_Order_Abundance"))
+
+asv_reflx_tt <- merge(asv_reflx, tt, by="ASV_ID")
+asv_reflx_tt <- asv_reflx_tt[mixedorder(asv_reflx_tt$ASV_ID),]
+
+write.csv(asv_reflx_tt,
+          paste0(outDIR,
+                 "ASV_NewCate_reflx_tt.csv"),
+          row.names = F)
+
+```
+
+## individual-level abundance of NewCate
+```{r}
+all_indi_cate <- read.csv(paste0(outDIR,
+                               "Merged_CountTaxatab_IDcheck_",
+                               "HLB", "_NewCate.csv"), row.names = 1)
+all_indi_cate <- all_indi_cate %>%
+  select(colnames(all_indi_cate)[grep("HLB", colnames(all_indi_cate))], New_Order)
+
+# calculate the RRA of each taxa within a sample
+# the total reads of a sample
+sample_total <- all_indi_cate %>%
+  pivot_longer(cols = -New_Order,
+               names_to = "sample",
+               values_to = "count") %>%
+  group_by(sample) %>%
+  summarise(total_reads = sum(count), .groups = "drop")
+# the total reads of cate within a sample
+taxa_count <- all_indi_cate %>%
+  pivot_longer(cols = -New_Order,
+               names_to = "sample",
+               values_to = "count") %>%
+  group_by(New_Order, sample) %>%
+  summarise(cate_total = sum(count), .groups = "drop")
+# combine and calculate RRA
+all_indi_cate <- taxa_count %>% 
+  left_join(sample_total, by = "sample") %>%
+  mutate(RRA = (cate_total / total_reads) * 100) %>%
+  pivot_wider(id_cols = New_Order,
+              names_from = sample,
+              values_from = RRA)
+
+# collectively for other species
+for (i in 2:length(sp_key_level)) {
+  curr_sp_key <- sp_key_level[i]
+  
+  
+  curr_indi_cate <- read.csv(paste0(outDIR,
+                                 "Merged_CountTaxatab_IDcheck_",
+                                 curr_sp_key, "_NewCate.csv"), row.names = 1)
+  curr_indi_cate <- curr_indi_cate %>%
+    select(colnames(curr_indi_cate)[grep(curr_sp_key, colnames(curr_indi_cate))], New_Order)
+  
+  # calculate the RRA of each taxa within a sample
+  # the total reads of a sample
+  curr_sample_total <- curr_indi_cate %>%
+    pivot_longer(cols = -New_Order,
+                 names_to = "sample",
+                 values_to = "count") %>%
+    group_by(sample) %>%
+    summarise(total_reads = sum(count), .groups = "drop")
+  # the total reads of cate within a sample
+  curr_taxa_count <- curr_indi_cate %>%
+    pivot_longer(cols = -New_Order,
+                 names_to = "sample",
+                 values_to = "count") %>%
+    group_by(New_Order, sample) %>%
+    summarise(cate_total = sum(count), .groups = "drop")
+  # combine and calculate RRA
+  curr_indi_cate <- curr_taxa_count %>% 
+    left_join(curr_sample_total, by = "sample") %>%
+    mutate(RRA = (cate_total / total_reads) * 100) %>%
+    pivot_wider(id_cols = New_Order,
+                names_from = sample,
+                values_from = RRA)
+  
+  # combine the indi_cate tables
+  
+  all_indi_cate <- all_indi_cate %>%
+    full_join(curr_indi_cate, by = "New_Order")
+}
+
+# replace NA into 0
+all_indi_cate[is.na(all_indi_cate)] <- 0
+all_indi_cate <- all_indi_cate %>%
+  arrange(New_Order)
+
+write.csv(all_indi_cate,
+          paste0(outDIR, 
+                 "NewCate_Inidvidual.csv"),
+          row.names = F)
+
+```
+
+
+
+

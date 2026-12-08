@@ -1,0 +1,1373 @@
+---
+title: "Diversity_analysis"
+output: html_notebook
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+With phyloseq objects
+this script perform diversity analysis
+
+# Environment loading
+```{r warning=FALSE}
+wDIR = "C:/All_Bat_Species_metabarcoding/"
+```
+
+setting up package  
+
+```{r message=FALSE, warning=FALSE}
+library(gtools)
+library(gdata)
+library(dplyr)
+library(tidyr)
+library(tidyverse)
+library(seqinr)
+library(decontam)
+library(stringr)
+library(scales)
+library(vegan)
+library(phyloseq)
+library(microbiome)
+library(hrbrthemes)
+library(tibble)
+library(ggplot2)
+library(knitr)
+library(reshape2)
+library(ggpubr)
+library(agricolae)
+library(pracma)
+library(hilldiv)
+library(iNEXT)
+library(RVAideMemoire)
+library(cluster)
+library(dendextend)
+library(factoextra)
+library(NbClust)
+library(patchwork)
+library(phytools)
+library(multcompView)
+```
+
+file path  
+```{r}
+wDIR = "C:/All_Bat_Species_metabarcoding/"
+outDIR = paste0(wDIR, "R_pipeline/Diversity_output_IDcheck/")
+inDIR = paste0(wDIR, "R_pipeline/")
+
+input.count.name <- paste0(outDIR, "Counttab_ASVs_Combined_")
+input.taxa.name <- paste0(outDIR, "Taxatab_Combined_")
+input.metadata.name <- paste0(outDIR, "Metadata_Combined_sample_")
+input.fas.name <- paste0(outDIR, "Matched_ASVs_Combined_0.000001_99_")
+input.merge.name <- paste0(outDIR, "Merged_CountTaxatab_ASVs_Combined_")
+```
+
+# Alpha Diversity analysis 
+
+loading files  
+```{r}
+metadata_newcate <- read.csv(paste0(inDIR,
+                                    "Metadata_Combined_sample_MC_rmB_Unk_tidy_check_cated_factor_IDcheck.csv"),
+                             row.names = 1,
+                             na.strings = c("", "NA"))
+
+taxa_newcate <- read.csv(paste0(inDIR,
+                                "Taxatab_Combined_MC_rmB_Unk_tidy_check_cated_IDcheck.csv"),
+                         row.names = 1,
+                         na.strings = c("", "NA"))
+
+# the phyloseq object
+phyloseq_newcate <- readRDS(paste0(inDIR,
+                                   "Phyloseq_MC_rmB_Unk_tidy_check_cated_IDcheck.rds"))
+
+```
+
+## add other body info and ultrasounic info  
+```{r}
+# readin the info table
+metadata_body_info <- read.csv(paste0(wDIR, "R_pipeline/Body info_AllBats_input.csv"),
+                                  na.strings = c(""))
+# select the major column
+metadata_body_info <- metadata_body_info %>% select(any_of(c("Species_Name", "Body_mean", "Tail_mean", "Ears_mean",
+                                                                 "Hint_foot_mean", "Forearm_mean", "Weight_mean", "Wing_span_m",
+                                                                 "Wing_area_m2", "Wing_load_mean", "Wing_loading_rank", "Aspect_ratio_mean",
+                                                                 "Aspect_ration_rank", "Tip_shape_index_mean", "Tip_shape_index_rank",
+                                                                 "souna_Location", "Call_structure", "Duration_mean", "IPI_mean", "PF_mean",
+                                                                 "HF_mean", "LF_mean", "ST_mean", "EF_mean", "Bandwidth_mean")))
+
+# merge the body info into the metadata table
+metadata_newcate <- metadata_newcate %>% rownames_to_column("Sample_ID") %>%
+                                  left_join(metadata_body_info, by = "Species_Name")
+rownames(metadata_newcate) <- metadata_newcate$Sample_ID
+
+# The following factors are worth trying whether they are influenciable
+body_info <- c("Body_mean", "Tail_mean", "Ears_mean", "Hint_foot_mean", "Forearm_mean", "Weight_mean", # morphological info
+               "Wing_span_m", "Wing_area_m2", "Wing_load_mean", "Wing_loading_rank",  # wing info (1-2 species lack)
+               "Aspect_ratio_mean", "Aspect_ration_rank", "Tip_shape_index_mean", "Tip_shape_index_rank", # wing info (1-2 species lack)
+               "souna_Location", "Call_structure", "Duration_mean", "IPI_mean", "PF_mean") # souna info
+               # "HF_mean", "LF_mean", "ST_mean", "EF_mean", "Bandwidth_mean" # >3 species lack
+
+# factor-ize the rank factors in the table
+metadata_newcate$Wing_loading_rank <- factor(metadata_newcate$Wing_loading_rank,
+                                                       levels = c("Very low", "Low", "Mid", "Mid-High", "High"))
+metadata_newcate$Aspect_ration_rank <- factor(metadata_newcate$Aspect_ration_rank,
+                                                       levels = c("Low", "Low-Mid", "Mid", "Mid-High", "High"))
+metadata_newcate$Tip_shape_index_rank <- factor(metadata_newcate$Tip_shape_index_rank,
+                                                       levels = c("Low", "Mid", "High"))
+metadata_newcate$souna_Location <- factor(metadata_newcate$souna_Location,
+                                                       levels = c("Hong Kong", "Longzhou", "Guizhou", "Thailand", "Guilin", "Vietnam"))
+metadata_newcate$Call_structure <- factor(metadata_newcate$Call_structure,
+                                                       levels = c("FM", "FM/QCF", "CF-FM", "FM-CF-FM"))
+
+# update the body & ultrasouna info into phyloseq object
+sample_data(phyloseq_newcate) <- sample_data(metadata_newcate)
+
+saveRDS(phyloseq_newcate, paste0(inDIR, "Phyloseq_MC_rmB_Unk_tidy_check_cated_IDcheck.rds"))
+
+```
+
+## Calculate hill number (alpha diversity) (abundance based)  
+
+```{r}
+############# Diversity comparison test between groups of samples.  
+
+# prepare hierarchy dataframe
+asv_tab <- otu_table(phyloseq_newcate, taxa_are_rows = T)
+meta_tab <- sample_data(phyloseq_newcate)
+hierarchy_tab <- data.frame(Sample = rownames(meta_tab), pecies = meta_tab$Species_Name) 
+# A two-column matrix indicating the relation between samples (first column) and groups (second column).
+```
+
+### [Hill vs q] plots (abundance based)
+```{r}
+############# prepare alpha/gamma diversity plot (hill vs q)  
+for (div_type in c("gamma", "alpha")) {
+  
+  # file name
+  pdf_name_hill_vs_q <- paste0(outDIR, "Chapter5.1.1_Hill.vs.q_", div_type, "_abundance_AllBats_diet.pdf")
+  p_title <- paste0(str_to_title(div_type), " diversity")
+  
+  # plot table (alpha / gamma) prepare
+  hill_profile <- div_profile(asv_tab,
+                              hierarchy = hierarchy_tab,
+                              level = div_type,
+                              qvalues = seq(from = 0, to = 2, by =(0.1)))
+  hill_prof_df <- melt(hill_profile)
+  colnames(hill_prof_df) <- c("q","Group", "Value")
+  hill_prof_df$marker <- ""
+  
+  # save this table as the input for hill_vs_q plot with 3 markers
+  write.csv(hill_prof_df, paste0(outDIR, "Chapter5.1.1_Hill.vs.q_", div_type, "_abundance_AllBats_diet_Hill_tab_q_all.csv"))
+  
+  # plot hill.vs.q
+  hill_q_plot <- ggplot(hill_prof_df, aes(x = q, y = Value, group = Group)) +
+                        facet_grid(. ~ marker) +
+                        geom_line(aes(color=Group), size = 1) +
+                        scale_color_manual(values = color_species_level, breaks = Species_Name_level) +
+                        theme(legend.text = element_text(size = 7), legend.title = element_blank(),
+                              legend.key.size = unit(0.5, "cm")) +
+                        labs(y = "Hill number", x = "q value", title = p_title) +
+                        theme_bw()
+  
+  ggsave(filename = pdf_name_hill_vs_q, plot=hill_q_plot, width = 7, height = 5)
+  
+  # you can extract hill number at q=0,1,2
+  hill_df <- hill_prof_df
+  hill_df_012 <- hill_df[hill_df$q %in% c(0,1,2),]
+  write.csv(hill_df_012, paste0(outDIR, "Chapter5.1.1_Hill.vs.q_", div_type, "_abundance_AllBats_diet_Hill_tab_q_012.csv"))
+}
+```
+
+### Hill number boxplot (abundance based)  
+
+First the boxplot at Species level
+```{r}
+############### Prepare alpha/gamma diversity tables  
+
+hill_df_0 <- div_test(asv_tab, qvalue = 0, hierarchy = hierarchy_tab, posthoc = T)
+hill_df_1 <- div_test(asv_tab, qvalue = 1, hierarchy = hierarchy_tab, posthoc = T)
+hill_df_2 <- div_test(asv_tab, qvalue = 2, hierarchy = hierarchy_tab, posthoc = T)
+
+############### mean of the hill numbers of the individuals of each species
+hill_data <- list(hill_df_0$data, hill_df_1$data, hill_df_2$data)
+hill_mean <- aggregate(hill_data[[1]][,3], list(hill_data[[1]]$Group), mean)
+
+for (k in 2:length(hill_data)) {
+  hill_mean <- cbind(hill_mean, aggregate(hill_data[[k]][,3], list(hill_data[[1]]$Group), mean)$x)
+}
+
+colnames(hill_mean) <- c("Bat_Species", "q0_mean", "q1_mean", "q2_mean")
+write.csv(hill_mean, paste0(outDIR, "Chapter5.1.2_Hill_tab_abundance_AllBats_diet_hill.value(alpha)_qmean.csv"), row.names = T)
+
+# hill stat (alpha).  pairwise test
+hill_test <- list(hill_df_0$posthoc, hill_df_1$posthoc, hill_df_2$posthoc)
+hill_pairwise <- hill_test[[1]]$P.adj
+
+for (k in 2:length(hill_test)) {
+  hill_pairwise <- cbind(hill_pairwise, hill_test[[k]]$P.adj)
+}
+
+rownames(hill_pairwise) <- rownames(hill_test[[1]])
+colnames(hill_pairwise) <- paste0(c("q0", "q1", "q2"), " (p.value)")
+write.csv(hill_pairwise, paste0(outDIR, "Chapter5.1.2_Hill_tab_abundance_AllBats_diet_hill.pairwise.test_q.csv"), row.names = T)
+
+```
+
+## Calculate hill number (alpha diversity) (incidence based)  
+
+The following hill number will be calculated based on the incidence asv_tab.
+At q=2, incidence based hill number equals to the Levins' niche breadth
+
+```{r}
+############# Diversity comparison test between groups of samples.  
+
+# convert asv_tab into incidence format
+asv_tab_incid <- read_to_occur(asv_tab)
+
+# other used variables
+
+meta_tab
+hierarchy_tab
+# A two-column matrix indicating the relation between samples (first column) and groups (second column).
+
+```
+
+### [Hill vs q] plots (incidence based)  
+
+```{r}
+############# prepare alpha/gamma diversity plot (hill vs q)  
+for (div_type in c("gamma", "alpha")) {
+  
+  # file name
+  pdf_name_hill_vs_q <- paste0(outDIR, "Chapter5.1.1_Hill.vs.q_", div_type, "_incidence_AllBats_diet.pdf")
+  p_title <- paste0(str_to_title(div_type), " diversity")
+  
+  # plot table (alpha / gamma) prepare
+  hill_profile <- div_profile(asv_tab_incid,
+                              hierarchy = hierarchy_tab,
+                              level = div_type,
+                              qvalues = seq(from = 0, to = 2, by =(0.1)))
+  hill_prof_df <- melt(hill_profile)
+  colnames(hill_prof_df) <- c("q","Group", "Value")
+  hill_prof_df$marker <- ""
+  
+  # save this table as the input for hill_vs_q plot with 3 markers
+  write.csv(hill_prof_df, paste0(outDIR, "Chapter5.1.1_Hill.vs.q_", div_type, "_incidence_AllBats_diet_Hill_tab_q_all.csv"))
+  
+  # plot hill.vs.q
+  hill_q_plot <- ggplot(hill_prof_df, aes(x = q, y = Value, group = Group)) +
+                        facet_grid(. ~ marker) +
+                        geom_line(aes(color=Group), size = 1) +
+                        scale_color_manual(values = color_species_level, breaks = Species_Name_level) +
+                        theme(legend.text = element_text(size = 7), legend.title = element_blank(),
+                              legend.key.size = unit(0.5, "cm")) +
+                        labs(y = "Hill number", x = "q value", title = p_title) +
+                        theme_bw()
+  
+  ggsave(filename = pdf_name_hill_vs_q, plot=hill_q_plot, width = 7, height = 5)
+  
+  # you can extract hill number at q=0,1,2
+  hill_df <- hill_prof_df
+  hill_df_012 <- hill_df[hill_df$q %in% c(0,1,2),]
+  write.csv(hill_df_012, paste0(outDIR, "Chapter5.1.1_Hill.vs.q_", div_type, "_incidence_AllBats_diet_Hill_tab_q_012.csv"))
+}
+```
+
+### Hill number boxplot (incidence based)  
+
+First the boxplot at Species level
+```{r}
+############### Prepare alpha/gamma diversity tables  
+
+hill_df_0 <- div_test(asv_tab_incid, qvalue = 0, hierarchy = hierarchy_tab, posthoc = T)
+hill_df_1 <- div_test(asv_tab_incid, qvalue = 1, hierarchy = hierarchy_tab, posthoc = T)
+hill_df_2 <- div_test(asv_tab_incid, qvalue = 2, hierarchy = hierarchy_tab, posthoc = T)
+
+############### mean of the hill numbers of the individuals of each species
+hill_data <- list(hill_df_0$data, hill_df_1$data, hill_df_2$data)
+hill_mean <- aggregate(hill_data[[1]][,3], list(hill_data[[1]]$Group), mean)
+
+for (k in 2:length(hill_data)) {
+  hill_mean <- cbind(hill_mean, aggregate(hill_data[[k]][,3], list(hill_data[[1]]$Group), mean)$x)
+}
+
+colnames(hill_mean) <- c("Bat_Species", "q0_mean", "q1_mean", "q2_mean")
+write.csv(hill_mean, paste0(outDIR, "Chapter5.1.2_Hill_tab_incidence_AllBats_diet_hill.value(alpha)_qmean.csv"), row.names = T)
+
+# hill stat (alpha).  pairwise test
+hill_test <- list(hill_df_0$posthoc, hill_df_1$posthoc, hill_df_2$posthoc)
+hill_pairwise <- hill_test[[1]]$P.adj
+
+for (k in 2:length(hill_test)) {
+  hill_pairwise <- cbind(hill_pairwise, hill_test[[k]]$P.adj)
+}
+
+rownames(hill_pairwise) <- rownames(hill_test[[1]])
+colnames(hill_pairwise) <- paste0(c("q0", "q1", "q2"), " (p.value)")
+write.csv(hill_pairwise, paste0(outDIR, "Chapter5.1.2_Hill_tab_incidence_AllBats_diet_hill.pairwise.test_q.csv"), row.names = T)
+
+```
+
+# Rarefaction curve by sample & read count  
+
+calculate based on Taxa  
+
+```{r}
+################### by sample (taxa based)
+species_list <- readRDS(paste0(inDIR, "Species_list_MC_rmB_Unk_tidy_check_cated_IDcheck.rds")) 
+
+# category * sample table
+div_taxa_count_tab_RRA <- read.csv(paste0(inDIR, "Cat_prop_table_MC_rmB_Unk_tidy_check_cated_IDcheck_Order_RRA.csv"), row.names = 1) # 33 taxa
+
+taxa_tab_abun <- div_taxa_count_tab_RRA %>% select(!any_of("hit_number"))
+marker <- ""
+plot_title <- ""
+
+table_occur_df <- as.data.frame(decostand(taxa_tab_abun, "pa")) # pa: scale x to presence/absence scale (0/1).
+
+matrix <- list(as.data.frame(table_occur_df[, colnames(table_occur_df) %in% unname(unlist(species_list[1]))]))
+for (k in 2:length(species_list)) {
+  matrix <- c(matrix, list(as.data.frame(table_occur_df[,colnames(table_occur_df) %in% unname(unlist(species_list[k]))])))
+}
+
+names(matrix) <- names(species_list)
+matrix <- matrix[as.character(Species_Name_level)]
+
+out.raw_asv <- iNEXT(matrix, datatype = "incidence_raw", q=0, knots = 100, se = T, conf = 0.95) # can be failed due to limited taxa number in Miniopterus fuliginosus. re-run this line seperately
+# in iNext, the q=0 use the traditional Chao1/2
+# ChaoRichness: estimation of Phylum richness based on the methods proposed in Chao (1984, 1987)
+
+iNEXT_y_lab <- "Chao2 estimated Species richness by Taxa"
+iNEXT_title <- plot_title
+iNEXT_pdf_name <- paste0(outDIR, "Chapter5.2_Rarefaction_curve_AllBats_diet_Taxa_incidence_Chao2_(iNEXT).pdf")
+
+chao.inext.p <- ggiNEXT(out.raw_asv, type = 1, color.var = "Assemblage") +
+                  scale_fill_manual(values = color_species_level, breaks = Species_Name_level) +
+                  scale_color_manual(values = color_species_level, breaks = Species_Name_level) +
+                  scale_shape_manual(values = rep(19, length(color_species_level))) +
+                  theme_bw() +
+                  theme(legend.title = element_blank(),
+                        legend.position = "right",
+                        legend.box = "vertical") +
+                  labs(x = "Number of Samples",
+                       y = iNEXT_y_lab,
+                       titile = iNEXT_title,
+                       size = 5) +
+                  guides(fill = "none", shape = "none")
+                  
+ggsave(filename = iNEXT_pdf_name, plot = chao.inext.p, width = 7, height = 5)
+
+```
+
+# Generalized Linear Model  
+use hill number as response variable, generate a glm
+```{r}
+# hill number based on abundance
+hill_df_0 <- div_test(asv_tab, qvalue = 0, hierarchy = hierarchy_tab, posthoc = T)
+hill_df_1 <- div_test(asv_tab, qvalue = 1, hierarchy = hierarchy_tab, posthoc = T)
+hill_df_2 <- div_test(asv_tab, qvalue = 2, hierarchy = hierarchy_tab, posthoc = T)
+
+# add hill number data into div_df
+div_hill_0 <- hill_df_0$data
+colnames(div_hill_0) <- c("Sample_ID", "Species_Name", "Hill_q_0")
+div_hill_1 <- hill_df_1$data
+colnames(div_hill_1) <- c("Sample_ID", "Species_Name", "Hill_q_1")
+div_hill_2 <- hill_df_2$data
+colnames(div_hill_2) <- c("Sample_ID", "Species_Name", "Hill_q_2")
+
+div_hill_df <- merge(div_df, div_hill_0, by = c("Sample_ID", "Species_Name")) %>% 
+               merge(        div_hill_1, by = c("Sample_ID", "Species_Name")) %>%
+               merge(        div_hill_2, by = c("Sample_ID", "Species_Name"))
+
+rm(div_hill_0)
+rm(div_hill_1)
+rm(div_hill_2)
+
+# data_tab need 
+div_hill_df # meta_data + shannon_diversity + hill_tab_012
+```
+
+hill in all species
+```{r}
+##### q = 0
+lm_alpha_hill_q_0 <- glm(data = data.frame(div_hill_df),
+                          Hill_q_0 ~ Species_Name + Sex + Season + Location
+                          )
+summary(lm_alpha_hill_q_0)
+
+tab_model(lm_alpha_hill_q_0,
+          show.re.var = T,
+          digits = 5,
+          dv.labels = "Effects on Simpson")
+
+plot_model(lm_alpha_hill_q_0, type = "slop", show.data = T)
+
+##### q = 1
+lm_alpha_hill_q_1 <- glm(data = data.frame(div_hill_df),
+                          Hill_q_1 ~ Species_Name + Sex + Season + Location
+                          )
+
+lm_alpha_hill_q_1 <- glm(data = data.frame(div_hill_df),
+                          Hill_q_1 ~ Body_mean, family = Gamma(link = "log")
+                          )
+lm_alpha_hill_q_1 <- glm(data = data.frame(div_hill_df),
+                          Hill_q_1 ~ Species_Name, family = Gamma(link = "log")
+                          )
+
+summary(lm_alpha_hill_q_1)
+
+tab_model(lm_alpha_hill_q_1,
+          show.re.var = T,
+          digits = 5,
+          dv.labels = "Effects on Simpson")
+
+plot_model(lm_alpha_hill_q_1, type = "slop", show.data = T)
+
+##### q = 2
+lm_alpha_hill_q_2 <- glm(data = data.frame(div_hill_df),
+                          Hill_q_2 ~ Species_Name + Sex + Season + Location
+                          )
+summary(lm_alpha_hill_q_2)
+
+tab_model(lm_alpha_hill_q_2,
+          show.re.var = T,
+          digits = 5,
+          dv.labels = "Effects on Simpson")
+
+plot_model(lm_alpha_hill_q_2, type = "slop", show.data = T)
+
+
+# as q value increase, there are fewer species significantly different with the first bat species
+# no sex/season/location effects found in all q values
+```
+
+test the effect of body index
+```{r}
+library(lme4)
+library(car)
+# data
+div_hill_df
+
+######################################################
+# Here is a for loop to collect all body_info_factors
+# body info need to be test
+body_info_factor <- c("Body_mean", "Hint_foot_mean", "Forearm_mean", "Weight_mean", 
+                      "Wing_load_mean", "Wing_loading_rank", "Aspect_ratio_mean", "Aspect_ration_rank", "Tip_shape_index_mean", "Tip_shape_index_rank",
+                      "Call_structure", "Duration_mean", "IPI_mean", "PF_mean")
+
+# loop to apply glmer for all factors
+counter = 0
+list_glm <- list()
+
+for (vairable in body_info_factor) {
+  counter <- counter + 1
+  
+  curr_lm <- glmer(data = div_hill_df,
+                   as.formula(paste0("Hill_q_1 ~ ", vairable, " + (1|Species_Name)")),
+                   family = Gamma(link = "log"))
+  
+  curr_lm_df <- summary(curr_lm)$coefficients %>% as.data.frame()
+  curr_lm_df$variable <- vairable
+  
+  list_glm[[counter]] <- curr_lm_df %>% rownames_to_column("Factor") %>% # remove the Intercept row
+                                  filter(!(Factor == "(Intercept)")) %>% column_to_rownames("Factor")
+}
+
+all_lmer <- do.call(rbind, list_glm)
+write.csv(all_lmer, paste0(outDIR, "Chapter5_glmer_Body_info.csv"))
+
+```
+
+
+# Beta Diversity analysis
+
+Variables preparation  
+```{r}
+# phyloseq object
+phyloseq_newcate
+
+# meta data information tables
+meta_tab # meta_tab from phyloseq_newcate
+div_df # meta_tab + shannon_simpson index
+div_hill_df # meta_tab + shannon_simpson index + hill values
+div_df_beta <- div_hill_df # meta_tab used in this section
+
+# count_tab
+# there are two forms of count tab: a). samples vs ASV counts; b). samples vs Taxa counts
+# by ASV
+div_asv_count_tab <- otu_table(phyloseq_newcate, taxa_are_rows = T)
+div_asv_count_tab_percent <- prop.table(div_asv_count_tab, margin = 2) * 100
+
+# by new_cate taxa
+div_taxa_count_tab <- read.csv(paste0(inDIR, "Cat_count_table_MC_rmB_Unk_tidy_check_cated_IDcheck_Order.csv"),
+                               row.names = 1) %>%
+                              select(!any_of("hit_number"))
+
+# convert taxa_tab into otu format
+div_taxa_count_tab <- as.matrix(div_taxa_count_tab) %>% otu_table(taxa_are_rows = TRUE)
+div_taxa_count_tab_percent <- prop.table(div_taxa_count_tab, margin = 2) * 100
+
+```
+
+transformation
+```{r}
+# N-th root transformation
+div_asv_count_tab_percent_4th <- nthroot(div_asv_count_tab_percent, 4)
+div_taxa_count_tab_percent_4th <- nthroot(div_taxa_count_tab_percent, 4)
+
+# occurance transformation
+div_asv_count_tab_percent_occur <- read_to_occur(div_asv_count_tab_percent)
+div_taxa_count_tab_percent_occur <- read_to_occur(div_taxa_count_tab_percent)
+
+# meta_tab
+rownames(div_df_beta) <- div_df_beta$Sample_ID
+
+# "Genus" may cause problem in later analysis
+# Don't name column with "Genus" only
+# colnames(div_df_beta)[18] <- "Genus_Group" # "Genus" may cause problem in later analysis
+
+# taxa_tab
+tax_table(phyloseq_newcate)
+
+new_cate_order_csv <- read.csv(paste0(inDIR, "New_Cate_Color.csv"))
+new_cate_Order_taxa_order <- new_cate_order_csv$taxa # the order of new_cate (Order level)
+
+      # N-th root transformation
+phy_beta_asv_percent_4th <- phyloseq(otu_table(div_asv_count_tab_percent_4th, taxa_are_rows = T),
+                                 tax_table(phyloseq_newcate),
+                                 sample_data(div_df_beta),
+                                 phy_tree(phyloseq_newcate))
+      # occurrence transformation
+phy_beta_asv_percent_occur <- phyloseq(otu_table(div_asv_count_tab_percent_occur, taxa_are_rows = T),
+                                 tax_table(phyloseq_newcate),
+                                 sample_data(div_df_beta),
+                                 phy_tree(phyloseq_newcate))
+```
+
+## Ordination visualization  
+
+Use the PCoA method for the further analysis.  
+ASV abundance  
+```{r}
+# asv_abun
+physeq_pcoa <- phy_beta_asv_percent_4th
+transform <- "4th"
+dist <- "bray"
+pcoa_title <- paste0("PCoA ", "", " Bray-Curtis")
+
+# PCoA plot
+pcoa_ordination_asv_abun <- ordinate(physeq_pcoa, "PCoA", dist)
+
+pcoa_plot_asv_abun <- plot_ordination(physeq_pcoa, pcoa_ordination_asv_abun, type = "sample", color = "Species_Name", title = pcoa_title) +
+                        theme_bw() +
+                        stat_ellipse(geom = "polygon", type = "t", level = 0.95, alpha = 0.08, aes(fill = Species_Name)) +
+                        scale_color_manual(values = color_species_level) +
+                        scale_fill_manual(values = color_species_level)
+                        # type=t/norm : t-distribution and normal distribution
+
+pdf(file = paste0(outDIR, "Chapter6.1.1_Ordination_PCoA_AllBats_diet_4th_bray_asv_abun_Species.pdf"), width = 7, height = 5)
+plot(pcoa_plot_asv_abun)
+dev.off()
+
+```
+
+ASV incidance  
+```{r}
+# asv_incid
+physeq_pcoa <- phy_beta_asv_percent_occur
+transform <- "occur"
+dist <- "jaccard"
+pcoa_title <- paste0("PCoA ", "", " Jaccard")
+
+# PCoA plot
+pcoa_ordination_asv_incid <- ordinate(physeq_pcoa, "PCoA", dist)
+
+pcoa_plot_asv_incid <- plot_ordination(physeq_pcoa, pcoa_ordination_asv_incid, type = "sample", color = "Species_Name", title = pcoa_title) +
+                        theme_bw() +
+                        stat_ellipse(geom = "polygon", type = "t", level = 0.95, alpha = 0.08, aes(fill = Species_Name)) +
+                        scale_color_manual(values = color_species_level) +
+                        scale_fill_manual(values = color_species_level)
+                        # type=t/norm : t-distribution and normal distribution
+
+pdf(file = paste0(outDIR, "Chapter6.1.1_Ordination_PCoA_AllBats_diet_occur_jaccard_asv_incid_Species.pdf"), width = 7, height = 5)
+plot(pcoa_plot_asv_incid)
+dev.off()
+```
+
+## Record PCoA score  
+
+For later convenient, Here we add the PCoA score into the div_df_beta  
+
+```{r}
+div_df_beta
+
+###################### asv_abun
+physeq_pcoa <- phy_beta_asv_percent_4th
+transform <- "4th"
+dist <- "bray"
+pcoa_title <- paste0("PCoA ", "", " Bray-Curtis")
+
+# extract PCoA score
+pcoa_ordination <- ordinate(physeq_pcoa, "PCoA", dist)
+pcoa_ordination_score <- data.frame(pcoa_ordination$vectors)
+pcoa_ordination_score <- pcoa_ordination_score[,1:3] %>% rownames_to_column("Sample_ID")
+colnames(pcoa_ordination_score) <- c("Sample_ID", "asv_abun_PCoA1", "asv_abun_PCoA2", "asv_abun_PCoA3")
+
+# add scores into div_df_beta
+div_df_beta <- merge(div_df_beta, pcoa_ordination_score, by = "Sample_ID")
+
+
+###################### asv_incid
+physeq_pcoa <- phy_beta_asv_percent_occur
+transform <- "occur"
+dist <- "jaccard"
+pcoa_title <- paste0("PCoA ", "", " Jaccard")
+
+# extract PCoA score
+pcoa_ordination <- ordinate(physeq_pcoa, "PCoA", dist)
+pcoa_ordination_score <- data.frame(pcoa_ordination$vectors)
+pcoa_ordination_score <- pcoa_ordination_score[,1:3] %>% rownames_to_column("Sample_ID")
+colnames(pcoa_ordination_score) <- c("Sample_ID", "asv_incid_PCoA1", "asv_incid_PCoA2", "asv_incid_PCoA3")
+
+# add scores into div_df_beta
+div_df_beta <- merge(div_df_beta, pcoa_ordination_score, by = "Sample_ID")
+
+
+rownames(div_df_beta) <- div_df_beta$Sample_ID
+
+```
+
+
+## PCoA within a Genus  
+```{r}
+
+pcoa_tem_species_group <- c("Hipposideros armiger", "Hipposideros gentilis")
+genus_name <- "Hipposideros"
+genus_color <- c("#8B1A1A", "#FF3030")
+
+pcoa_tem_species_group <- c("Rhinolophus affinis", "Rhinolophus sinicus", "Rhinolophus pusillus")
+genus_name <- "Rhinolophus"
+genus_color <- c("#556B2F", "#CAFF70", "#A2CD5A")
+
+pcoa_tem_species_group <- c("Miniopterus pusillus", "Miniopterus magnater", "Miniopterus fuliginosus")
+genus_name <- "Miniopterus"
+genus_color <- c("#EEAD0E", "#B8860B", "#8B6508")
+
+pcoa_tem_species_group <- c("Myotis horsfieldii", "Myotis pilosus", "Myotis chinensis")
+genus_name <- "Myotis"
+genus_color <- c("#009ACD", "#00BFFF", "#00688B")
+
+# asv_abun
+physeq_pcoa <- phy_beta_asv_percent_4th %>% subset_samples(Species_Name %in% pcoa_tem_species_group)
+transform <- "4th"
+dist <- "bray"
+pcoa_title <- paste0("PCoA ", "", " Bray-Curtis ", genus_name)
+
+# PCoA plot
+pcoa_ordination_asv_abun <- ordinate(physeq_pcoa, "PCoA", dist)
+
+pcoa_plot_asv_abun <- plot_ordination(physeq_pcoa, pcoa_ordination_asv_abun, type = "sample", color = "Species_Name", title = pcoa_title) +
+                        theme_bw() +
+                        stat_ellipse(geom = "polygon", type = "t", level = 0.95, alpha = 0.08, aes(fill = Species_Name)) +
+                        scale_color_manual(values = genus_color) +
+                        scale_fill_manual(values = genus_color)
+                        # type=t/norm : t-distribution and normal distribution
+
+pdf(file = paste0(outDIR, "Chapter6.2.3_Ordination_PCoA_AllBats_diet_4th_bray_asv_abun_Species_g_",genus_name, ".pdf"), width = 7, height = 5)
+plot(pcoa_plot_asv_abun)
+dev.off()
+
+
+# asv_incid
+physeq_pcoa <- phy_beta_asv_percent_occur %>% subset_samples(Species_Name %in% pcoa_tem_species_group)
+transform <- "occur"
+dist <- "jaccard"
+pcoa_title <- paste0("PCoA ", "", " Jaccard ", genus_name)
+
+# PCoA plot
+pcoa_ordination_asv_incid <- ordinate(physeq_pcoa, "PCoA", dist)
+
+pcoa_plot_asv_incid <- plot_ordination(physeq_pcoa, pcoa_ordination_asv_incid, type = "sample", color = "Species_Name", title = pcoa_title) +
+                        theme_bw() +
+                        stat_ellipse(geom = "polygon", type = "t", level = 0.95, alpha = 0.08, aes(fill = Species_Name)) +
+                        scale_color_manual(values = genus_color) +
+                        scale_fill_manual(values = genus_color)
+                        # type=t/norm : t-distribution and normal distribution
+
+pdf(file = paste0(outDIR, "Chapter6.2.3_Ordination_PCoA_AllBats_diet_occur_jaccard_asv_incid_Species_g_",genus_name, ".pdf"), width = 7, height = 5)
+plot(pcoa_plot_asv_incid)
+dev.off()
+```
+
+# PERMANOVA test  
+Next, we want to do PERMANOVA test to see what influences the dietary composition of these bats.  
+First, check the variables we used in this section.  
+
+```{r}
+# factors that we want to test
+permanova_factor <- c("Sex", "Sampling_date", "Sampling_year", "Season", "Site", "Location", "Spot")
+
+# meta_data
+div_df_beta
+
+# using 'for loop' to collect PERMANOVA & beta-dispersion  for each table
+# input: [transformed otu table], [metadata table]
+# output: [PERMANVOA result table], [beta-dispersion result table]
+```
+
+## ASV based - PERMANOVA test  
+Here we do the PERMANOVA test for different factors within species groups
+
+```{r}
+########### ASV abundance ############
+# work otu table
+work_otu <- div_asv_count_tab_percent_4th
+dist_type <- "asv_abun"
+dist_method <- "bray"
+
+########### ASV incidence ############
+# work otu table
+work_otu <- div_asv_count_tab_percent_occur
+dist_type <- "asv_incid"
+dist_method <- "jaccard"
+
+# output files name
+table_name_PER <- paste0(outDIR, "Chapter6.3.1_PERMANOVA_AllBats_diet_", dist_type, "_permanova_test.csv")
+table_name_beta <- paste0(outDIR, "Chapter6.3.1_PERMANOVA_AllBats_diet_", dist_type, "_betadisper_test.csv")
+table_name_PER_pair <- paste0(outDIR, "Chapter6.3.1_PERMANOVA_AllBats_diet_", dist_type, "_paircomp.csv")
+plot_name_PER <- paste0(outDIR, "Chapter6.3.1_PERMANOVA_AllBats_diet_", dist_type, "_permanova_beta.pdf")
+
+################################ PERMANOVA loop - ASV based ################################
+# Calculate PERMANOVA & beta-dispersion within diff factors
+list_adonis <- list() # Collect PERMANOVA result of each factor
+counter <- 0
+list_beta <- list() # Collect beta-dispersion result of each factor
+
+for (curr_species in unique(div_df_beta$Species_Name)) {
+  
+  for (variable in permanova_factor) {
+    
+    counter = counter + 1
+    # for variable, some sample in meta_tab might be NA, which need to be removed
+    curr_meta <- div_df_beta %>% as("data.frame") %>% filter(Species_Name == curr_species) 
+    curr_genus <- unique(curr_meta$Genus_Group)
+    curr_samples <- rownames(curr_meta[!is.na(curr_meta[variable]),]) # remove samples are NA at [variable]
+    curr_meta <- curr_meta[rownames(curr_meta) %in% curr_samples,]
+    
+    if (nrow(unique(curr_meta[variable])) > 1) { # make sure there at least two samples under [variable]
+      
+      curr_otu <- work_otu
+      curr_otu <- curr_otu[, colnames(curr_otu) %in% curr_samples]
+      curr_dist <- curr_otu[rowSums(curr_otu) != 0, ] %>% 
+                        t() %>%
+                        vegdist(method = dist_method) # give the distance between two different sample group
+      
+      # calculate PERMANVOA
+      current_ado <- adonis2(as.formula(paste0("curr_dist ~ ", variable)), curr_meta)
+      
+      current_res <- as.data.frame(current_ado)[1,]
+      current_res$Species_Name <- curr_species
+      current_res$Genus_Group <- curr_genus
+      current_res$variable <- variable
+      current_res$sample_number <- length(curr_samples)
+      
+      list_adonis[[counter]] <- current_res
+      
+      # beta-dispersion
+      curr_g <- curr_meta[match(rownames(as.matrix(curr_dist)), rownames(curr_meta)),][, variable]
+      curr_beta <- betadisper(curr_dist, curr_g)
+      list_beta[[counter]] <- anova(curr_beta)
+    } else {
+      #  for those samples with only 1 level under current variable, we just record it with a blank row
+      current_res <- data.frame(matrix(nrow=1, ncol=8))
+      colnames(current_res) <- c("Df", "SumOfSqs", "R2", "F", "Pr(>F)", "Species_Name", "variable", "sample_number")
+      current_res$Species_Name <- curr_species
+      current_res$Genus_Group <- curr_genus
+      current_res$variable <- variable
+      current_res$sample_number <- length(curr_samples)
+      
+      list_adonis[[counter]] <- current_res
+      
+      # beta-dispersion
+      curr_beta <- data.frame(matrix(nrow=2, ncol=5))
+      colnames(curr_beta) <- c("Df", "Sum Sq", "Mean Sq", "F value", "Pr(>F)")
+      rownames(curr_beta) <- c("Groups", "Residuals")
+      list_beta[[counter]] <- curr_beta
+    }
+  }
+}
+
+all_adonis <- do.call(rbind, list_adonis)
+all_adonis$fdr <- p.adjust(all_adonis$`Pr(>F)`, method = "fdr")
+all_adonis_asv_abun <- all_adonis
+
+################################ beta-dispersion - ASV based ################################
+list_beta_df <- data.frame()
+
+for (i in 1:length(list_beta)) {
+  if (length(list_beta[[i]]) == 0) {
+    list_beta_df[nrow(list_beta_df) + 1, ] <- NA
+    
+  } else {
+    current_beta <- as.data.frame(list_beta[i])["Groups",]
+    current_beta <- as.data.frame(cbind(current_beta,
+                                        as.data.frame(list_adonis[i])[c("Species_Name", "variable")]))
+    
+    if (length(list_beta_df) == 0) {
+      list_beta_df <- current_beta
+    } else {
+      list_beta_df[nrow(list_beta_df) + 1, ] <- current_beta
+    }
+  }
+}
+
+# add beta_dispersion status into all_adonis
+
+all_adonis_asv_abun$beta_value <- NA
+all_adonis_asv_abun$beta_significant <- NA
+
+for (curr_species in unique(all_adonis_asv_abun$Species_Name)) {
+  for (variable in unique(all_adonis_asv_abun$variable)) {
+    
+    curr_species_beta_value <- list_beta_df[list_beta_df$variable == variable & 
+                                            list_beta_df$Species_Name == curr_species,]$Pr..F.
+    
+    all_adonis_asv_abun[all_adonis_asv_abun$variable == variable &
+                        all_adonis_asv_abun$Species_Name == curr_species,]$beta_value <- curr_species_beta_value
+    
+    if (is.na(curr_species_beta_value)) {
+      all_adonis_asv_abun[all_adonis_asv_abun$variable == variable &
+                          all_adonis_asv_abun$Species_Name == curr_species,]$beta_significant <- NA
+    } else if (curr_species_beta_value < 0.05) {
+      all_adonis_asv_abun[all_adonis_asv_abun$variable == variable &
+                          all_adonis_asv_abun$Species_Name == curr_species,]$beta_significant <- TRUE
+    } else {
+      all_adonis_asv_abun[all_adonis_asv_abun$variable == variable &
+                          all_adonis_asv_abun$Species_Name == curr_species,]$beta_significant <- FALSE
+    }
+  }
+}
+
+list_beta_df_asv_abun <- list_beta_df
+
+# write out the PERMANOVA & beta test
+write_csv(all_adonis_asv_abun, table_name_PER)
+write.csv(list_beta_df_asv_abun, table_name_beta)
+
+################################ plot - ASV based ################################
+all_adonis <- all_adonis_asv_abun
+list_beta_df <- list_beta_df_asv_abun
+
+# plot
+all_adonis_PER_plot <- all_adonis %>% mutate(Percent = R2 * 100,
+                                    stars = stars.pval(`Pr(>F)`))
+
+all_adonis_PER_plot$variable <- factor(all_adonis_PER_plot$variable,
+                              levels = permanova_factor)
+
+all_adonis_PER_plot$Species_Name <- factor(all_adonis_PER_plot$Species_Name,
+                                  levels = Species_Name_level)
+
+all_adonis_PER_plot$Genus_Group <- factor(all_adonis_PER_plot$Genus_Group,
+                                  levels = Genus_level)
+
+per_plot_list <- list()
+
+for (curr_species in Species_Name_level) {
+  PER_plot_df_curr <- all_adonis_PER_plot %>% filter(Species_Name == curr_species)
+  
+  plot_name <- paste0("p_", gsub(" ", "_", curr_species))
+  
+  per_plot_list[[plot_name]] <- ggplot(PER_plot_df_curr, aes(x = Percent, y = variable, fill = beta_significant)) +
+                                          geom_bar(stat = "identity") +
+                                          scale_fill_manual(breaks = c(FALSE, TRUE),values = c("#56B4E9","#C0C0C0")) +
+                                          xlab(curr_species) +
+                                          ylab(NULL) +
+                                          theme_classic() +
+                                          theme(
+                                                panel.grid = element_blank(),
+                                                legend.position = "right",
+                                                strip.background = element_rect(color = "white", fill = "white"),
+                                                strip.text.y = element_text(angle = 0, hjust = 0, face = "bold"),
+                                                strip.placement = "outside",
+                                                panel.spacing.y = unit(1, "lines")
+                                                ) +
+                                          geom_text(aes(label = stars), position=position_dodge(width=0.9), colour = "black", size = 4)
+}
+
+
+PERMANOVA_plot_species <- (per_plot_list[["p_Hipposideros_armiger"]] + per_plot_list[["p_Hipposideros_gentilis"]] + plot_spacer()) /
+                          (per_plot_list[["p_Rhinolophus_affinis"]]  + per_plot_list[["p_Rhinolophus_sinicus"]]   + per_plot_list[["p_Rhinolophus_pusillus"]]) /
+                          (per_plot_list[["p_Tylonycteris_fulvida"]]+ plot_spacer() + plot_spacer()) /
+                          (per_plot_list[["p_Pipistrellus_abramus"]] + plot_spacer() + plot_spacer()) /
+                          (per_plot_list[["p_Miniopterus_pusillus"]] + per_plot_list[["p_Miniopterus_magnater"]]  + per_plot_list[["p_Miniopterus_fuliginosus"]]) /
+                          (per_plot_list[["p_Myotis_horsfieldii"]]   + per_plot_list[["p_Myotis_pilosus"]]        + per_plot_list[["p_Myotis_chinensis"]]) + 
+  plot_layout(guides = "collect") + plot_annotation(title = paste0("PERMANOVA (", dist_type, " based)"))
+
+# PERMANOVA_plot_species <- PERMANOVA_plot_species + xlab("% explained by varience") + ylab("Variables")
+ggsave(filename = plot_name_PER, width = 12, height = 20)
+```
+
+## Species Group PERMANOVA  
+
+```{r}
+# distance matrix
+dist_asv_abun
+dist_asv_incid
+dist_taxa_abun
+dist_taxa_incid
+
+# metadata
+div_df_beta_perm <- div_df_beta[match(rownames(as.matrix(dist_asv_abun)), rownames(div_df_beta)),]
+
+Naming_space[["div_df_beta_perm"]] <- "==div_df_beta, reorder the seq of rows by asv_tab"
+
+# PERMANOVA for species
+adonis_asv_abun_species <- adonis2(dist_asv_abun ~ Species_Name, data = div_df_beta_perm)
+adonis_asv_incid_species <- adonis2(dist_asv_incid ~ Species_Name, data = div_df_beta_perm)
+adonis_taxa_abun_species <- adonis2(dist_taxa_abun ~ Species_Name, data = div_df_beta_perm)
+adonis_taxa_incid_species <- adonis2(dist_taxa_incid ~ Species_Name, data = div_df_beta_perm)
+
+### Test Genus_Group while species_name as cofounder
+### seems Genus_Group have no influence
+adonis_asv_abun_species_genus <- adonis2(dist_asv_abun ~ Species_Name + Genus_Group, data = div_df_beta_perm)
+adonis_asv_incid_species_genus <- adonis2(dist_asv_incid ~ Species_Name + Genus_Group, data = div_df_beta_perm)
+adonis_taxa_abun_species_genus <- adonis2(dist_taxa_abun ~ Species_Name + Genus_Group, data = div_df_beta_perm)
+adonis_taxa_incid_species_genus <- adonis2(dist_taxa_incid ~ Species_Name + Genus_Group, data = div_df_beta_perm)
+
+adonis_asv_abun_species_genus_inter <- adonis2(dist_asv_abun ~ Species_Name * Genus_Group, data = div_df_beta_perm)
+adonis_asv_incid_species_genus_inter <- adonis2(dist_asv_incid ~ Species_Name * Genus_Group, data = div_df_beta_perm)
+adonis_taxa_abun_species_genus_inter <- adonis2(dist_taxa_abun ~ Species_Name * Genus_Group, data = div_df_beta_perm)
+adonis_taxa_incid_species_genus_inter <- adonis2(dist_taxa_incid ~ Species_Name * Genus_Group, data = div_df_beta_perm)
+
+list_species_adonis <- list()
+list_species_adonis[[1]] <- as.data.frame(adonis_asv_abun_species)[1,]
+list_species_adonis[[1]]$type <- "dist_asv_abun"
+
+list_species_adonis[[2]] <- as.data.frame(adonis_asv_incid_species)[1,]
+list_species_adonis[[2]]$type <- "dist_asv_incid"
+
+list_species_adonis[[3]] <- as.data.frame(adonis_taxa_abun_species)[1,]
+list_species_adonis[[3]]$type <- "dist_taxa_abun"
+
+list_species_adonis[[4]] <- as.data.frame(adonis_taxa_incid_species)[1,]
+list_species_adonis[[4]]$type <- "dist_taxa_incid"
+
+# beta dispersion for species
+groups_GP <- div_df_beta[match(rownames(as.matrix(dist_asv_abun)), rownames(div_df_beta)),][,"Species_Name"]
+
+dispGP_asv_abun_species <- betadisper(dist_asv_abun, groups_GP, type = c("median"))
+dispGP_asv_incid_species <- betadisper(dist_asv_incid, groups_GP, type = c("median"))
+dispGP_taxa_abun_species <- betadisper(dist_taxa_abun, groups_GP, type = c("median"))
+dispGP_taxa_incid_species <- betadisper(dist_taxa_incid, groups_GP, type = c("median"))
+
+beta_asv_abun_species <- anova(dispGP_asv_abun_species)
+beta_asv_incid_species <- anova(dispGP_asv_incid_species)
+beta_taxa_abun_species <- anova(dispGP_taxa_abun_species)
+beta_taxa_incid_species <- anova(dispGP_taxa_incid_species)
+
+list_species_adonis[[1]]$beta_disp <- beta_asv_abun_species$`Pr(>F)`[1]
+list_species_adonis[[2]]$beta_disp <- beta_asv_incid_species$`Pr(>F)`[1]
+list_species_adonis[[3]]$beta_disp <- beta_taxa_abun_species$`Pr(>F)`[1]
+list_species_adonis[[4]]$beta_disp <- beta_taxa_incid_species$`Pr(>F)`[1]
+
+species_adonis <- do.call(rbind, list_species_adonis)
+species_adonis$fdr <- p.adjust(species_adonis$`Pr(>F)`, method = "fdr")
+
+write.csv(species_adonis, paste0(outDIR, "Chapter6.3.2_PERMANOVA_AllBats_diet_permanova_species_groups.csv"))
+```
+
+# Clustering analysis  
+hierarchical clustering  
+
+```{r}
+# dist_abun
+dist_asv_abun # distance matrix
+div_asv_count_tab_percent_4th # count_tab
+# dist_incid
+dist_asv_incid
+div_asv_count_tab_percent_occur
+
+########## input variables
+  # abun
+dist_matrix_cluter <- dist_asv_abun
+count_tab <- div_asv_count_tab_percent_4th
+marker <- ""
+data_type <- "abundance"
+y_label= "Bray-Curtis distance"
+
+  # incid
+dist_matrix_cluter <- dist_asv_incid
+count_tab <- div_asv_count_tab_percent_occur
+marker <- ""
+data_type <- "incidence"
+y_label= "Jaccard distance"
+
+########## plot cluster
+cluster_name <- paste0(outDIR, "Chapter6.5.1_Hierarchical_cluster_AllBats_diet_", data_type, ".pdf")
+cluster_title <- paste0("Taxa of ", marker)
+sample_meta_info <- div_df_beta %>% data.frame()
+
+dist_cluster <- hclust(dist_matrix_cluter, method = "ward.D2")
+dist_dend <- as.dendrogram(dist_cluster, hang = 1) %>% set("leaves_pch", 19) #  %>% set("leaves_cex", 1)
+plot(dist_cluster)
+
+# color by species
+dend_cols <- as.character(sample_meta_info$color_species)
+dend_cols <- dend_cols[match(labels(dist_dend), sample_meta_info$Sample_ID)]
+labels_colors(dist_dend) <- dend_cols
+plot(dist_dend)
+
+# plot for save
+data_tab <- data.frame(t(count_tab))
+data_tab$Sample_ID <- rownames(data_tab)
+data.info <- merge(data_tab, sample_meta_info)
+rownames(data.info) <- data.info$Sample_ID
+end.pos <- 1+nrow(count_tab)
+
+grp.pos <- which(colnames(data.info) == "Species_Name")
+
+# try to color the node by call_structure
+# note perform good
+# body.pos <- which(colnames(sample_meta_info) == "Call_structure")
+# body.pos.ele <- unique(sample_meta_info$Call_structure)
+# body.pos.color <- colorRampPalette(RColorBrewer::brewer.pal(8, "Set2"))
+# body.pos.color <- body.pos.color(length(body.pos.ele))
+
+colLab <- function(n) {
+  if(is.leaf(n)){
+    a <- attributes(n)
+    ligne <- match(attributes(n)$label, data.info[,1]) # match the sample_ID from dendrogram$label and sample_meta_info
+    Latin.name=data.info[ligne,grp.pos]; # locate the row:sample_ID, column:selected variables
+    if(Latin.name=="Hipposideros armiger"){col="#8B1A1A"};
+    if(Latin.name=="Hipposideros gentilis"){col="#FF3030"};
+    if(Latin.name=="Rhinolophus affinis"){col="#556B2F"};
+    if(Latin.name=="Rhinolophus sinicus"){col="#CAFF70"};
+    if(Latin.name=="Rhinolophus pusillus"){col="#A2CD5A"};
+    if(Latin.name=="Tylonycteris fulvida"){col="#DDA0DD"};
+    if(Latin.name=="Pipistrellus abramus"){col="#EED5D2"};
+    if(Latin.name=="Miniopterus pusillus"){col="#EEAD0E"};
+    if(Latin.name=="Miniopterus magnater"){col="#B8860B"};
+    if(Latin.name=="Miniopterus fuliginosus"){col="#8B6508"};
+    if(Latin.name=="Myotis horsfieldii"){col="#009ACD"};
+    if(Latin.name=="Myotis pilosus"){col="#00BFFF"};
+    if(Latin.name=="Myotis chinensis"){col="#00688B"}
+
+    # Modification of leaf attribute
+    attr(n,"nodePar") <- c(a$nodePar,list(lab.cex=0.3,col=col,lab.col=col,lab.font=1)) #pch=19,cex=1,
+  }
+  return(n)
+}
+
+dL <- dendrapply(dist_dend, colLab)
+
+pdf(file = cluster_name, width = 30, height = 10)
+par(cex=0.6, mar=c(5, 8, 4, 1))
+plot(dL, ylab="", main="",sub="", axes=FALSE)
+par(cex=1)
+title( ylab=y_label, main=cluster_title)
+legend("topright", 
+       legend = Species_Name_level,
+       col = color_species_level,
+       text.font=rep(10, times = length(Species_Name_level)),
+       pch = rep(20, times = length(Species_Name_level)), bty = "n",  pt.cex = 1.5, cex = 0.8 , 
+       text.col = "black", horiz = FALSE, inset = c(0, 0.1))
+axis(2)
+
+dev.off()
+
+
+# circle cluster
+library(circlize)
+dist_dend_circle <- dL %>% color_branches(k = 4) %>% set("leaves_cex", 0.2)
+
+pdf(paste0(outDIR, "Chapter6.5.2_Hierarchical_cluster_AllBats_diet_", data_type, "_circle_v2.pdf"))
+circlize_dendrogram(dist_dend_circle)
+dev.off()
+
+
+# distance matrix
+species_asv_abun_dist
+species_asv_incid_dist
+################# input variables
+  # abund
+dist_matrix_cluter <- species_asv_abun_dist
+count_tab <- species_div_asv_count_tab_percent_4th
+marker <- ""
+data_type <- "abundance"
+y_label= "Bray-Curtis distance"
+
+  # incid
+dist_matrix_cluter <- species_asv_incid_dist
+count_tab <- species_div_asv_count_tab_percent_occur
+marker <- ""
+data_type <- "incidence"
+y_label= "Jaccard distance"
+
+########## plot cluster
+cluster_name <- paste0(outDIR, "Chapter8.2.1_Hierarchical_cluster_SpeciesLevel_AllBats_diet_", data_type, ".pdf")
+cluster_title <- paste0("Taxa of ", marker)
+sample_meta_info <- sp_pcoa %>% data.frame()
+
+dist_cluster <- hclust(dist_matrix_cluter, method = "ward.D2")
+dist_dend <- as.dendrogram(dist_cluster, hang = 0.1) %>% set("leaves_pch", 19) #  %>% set("leaves_cex", 1)
+plot(dist_cluster)
+
+# color by species
+dend_cols <- as.character(sp_pcoa$color_species)
+dend_cols <- dend_cols[match(labels(dist_dend), sp_pcoa$Species_Name)]
+labels_colors(dist_dend) <- dend_cols
+
+dist_dend <- dist_dend %>% set("leaves_col", dend_cols)
+
+pdf(file = cluster_name)
+plot(dist_dend)
+title( ylab=y_label, main=cluster_title)
+dev.off()
+
+saveRDS(dist_dend, paste0(outDIR, "Chapter8.2.1_Hierarchical_cluster_SpeciesLevel_AllBats_diet_", data_type, ".RDS"))
+# convert to a phylo object and save as .nweick
+# not very recommand
+phylo_tree <- ape::as.phylo(dist_dend)
+ape::write.tree(phylo_tree, file = paste0(outDIR, "Chapter8.2.1_Hierarchical_cluster_SpeciesLevel_AllBats_diet_tree_", data_type, ".nwk"))
+
+```
+
+# SIMPER test  
+
+calculate ASV/taxa contribute to the group differences (simper)   
+
+## ASV abundance & incidence - SIMPER test  
+```{r}
+########## setting variables
+# asv_abun
+phy_simper <- phy_beta_asv_percent_4th
+data_type <- "abundance"
+
+# asv_incid
+phy_simper <- phy_beta_asv_percent_occur
+data_type <- "incidence"
+
+# general variable
+asv_tab_simper <- otu_table(phy_simper, taxa_are_rows = T)
+
+taxa_tab_simper <- as.data.frame(tax_table(phy_simper))
+taxa_tab_sp_df_simper <- data.frame(Taxonomy = taxa_tab_simper$Order,
+                                    OTU = rownames(taxa_tab_simper))
+
+sample_info_simper <- data.frame(sample_data(phy_simper))
+
+simper_out_name <- paste0(outDIR, "Chapter6.6.1_SIMPER_AllBats_diet_", data_type)
+y_label ="% Weighted percentage of occurrence"
+
+########## run simper and carry out statistical analysis
+simper.pretty(asv_tab_simper, sample_info_simper, c('Species_Name'), perc_cutoff=1, low_cutoff = 'y', low_val=0.01, simper_out_name)
+simper.results <- read.csv(paste0(simper_out_name, "_clean_simper.csv"))
+cols= colnames(simper.results)
+simper.results[cols] <- lapply(simper.results[cols], as.factor)
+
+kruskal.pretty(asv_tab_simper, sample_info_simper, simper.results, c('Species_Name'), simper_out_name,taxa_tab_sp_df_simper)
+
+#Import
+KW.results = data.frame(read.csv(paste0(simper_out_name,"_krusk_simper.csv")))
+
+#Order by OTU#
+KW.results = KW.results[with(KW.results, order(OTU)),]
+
+# add back taxonomy info 
+for (k in 1:nrow(KW.results))
+{
+  KW.results[k,"Taxonomy"]<-taxa_tab_sp_df_simper[taxa_tab_sp_df_simper$OTU==KW.results$OTU[k],]$Taxonomy
+}
+
+write.csv(KW.results, paste0(simper_out_name,"_krusk_simper.csv"), row.names = T)
+
+
+#Remove non-significant
+KW.results.signif = KW.results[KW.results$fdr_krusk_p.val < 0.05,]
+KW.results.signif=KW.results.signif[!is.na(KW.results.signif$X),]
+
+#Order by OTU#
+KW.results.signif = KW.results.signif[with(KW.results.signif, order(OTU)),]
+KW.results.signif_1 = KW.results.signif[,-1]
+head(KW.results.signif_1)
+
+# add back taxonomy info 
+for (k in 1:nrow(KW.results.signif_1))
+{
+  KW.results.signif_1[k,"Taxonomy"]<-taxa_tab_sp_df_simper[taxa_tab_sp_df_simper$OTU==KW.results.signif_1$OTU[k],]$Taxonomy
+}
+
+write.csv(KW.results.signif_1, paste0(simper_out_name,"_krusk_simper_significant.csv"), row.names = T)
+
+#Calculate abundance - make plots # no need to do it when use incidence data
+taxa_list<-as.character(unique(KW.results.signif_1$Taxonomy))
+taxa_df = taxa_count_tab(phy_simper, taxa_level = "Order")
+
+abund=prop.table(as.matrix(taxa_df), margin=2)*100
+
+pdf(file = paste0(simper_out_name, ".pdf"), width = 15, height = 15) # defaults to 7 x 7 inches
+par(mfrow = c(3, 3), mar=c(6.5,4.1,4.1,2.1)) 
+for (i in 1:length(taxa_list)) 
+{ 
+  OTU_name<-taxa_list[i]
+  boxplot(as.numeric(abund[OTU_name,]) ~ sample_info_simper$Species_Name, 
+          xlab="", ylab=y_label, main=OTU_name, las=2)
+}
+dev.off()
+```
+
+## convert sig table
+```{r}
+KW.results.signif_1 <- read.csv(paste0(simper_out_name,"_krusk_simper_significant.csv"),
+                                row.names = 1)
+
+SIM_KW_sig_pretty <- KW.results.signif_1 %>%
+                        group_by(Comparison, Taxonomy) %>%
+                        summarise(sum_SIMPER_percen = sum(SIMPER)*100,
+                                  .groups = 'drop') %>% 
+                        pivot_wider(
+                          names_from = Taxonomy,
+                          values_from = sum_SIMPER_percen 
+                        ) %>%
+                        column_to_rownames("Comparison")
+SIM_KW_sig_pretty$Sum <- rowSums(SIM_KW_sig_pretty, na.rm = TRUE)
+
+write.csv(SIM_KW_sig_pretty, paste0(simper_out_name,"_krusk_simper_significant_PrettyInPercent.csv"),
+          row.names = T, na = "")
+```
+
+# Pianka's niche overlap index  
+
+calculate the niche overlap index at the 
+a). individual level
+b). species level
+
+```{r}
+library(spaa)
+# At the individual level
+
+# input:
+# rows: ASV count number
+# cols: individual samples
+
+# ASV_count_tab at the individual level
+# div_asv_count_tab_percent_4th <- nthroot(div_asv_count_tab_percent, 4)
+# div_asv_count_tab_percent_occur <- read_to_occur(div_asv_count_tab_percent)
+
+###################### asv_abun
+pianka_tab_indi_asv_abun <- spaa::niche.overlap(div_asv_count_tab, method = "pianka")
+write.csv(as.matrix(pianka_tab_indi_asv_abun), paste0(outDIR, "Chapter7.2.1_Pianka's_nich_overlap_individual_level_asv_abun_count.csv"))
+
+pianka_tab_indi_asv_abun <- spaa::niche.overlap(div_asv_count_tab_percent, method = "pianka")
+write.csv(as.matrix(pianka_tab_indi_asv_abun), paste0(outDIR, "Chapter7.2.1_Pianka's_nich_overlap_individual_level_asv_abun_RRA.csv"))
+
+pianka_tab_indi_asv_abun <- spaa::niche.overlap(div_asv_count_tab_percent_4th, method = "pianka")
+write.csv(as.matrix(pianka_tab_indi_asv_abun), paste0(outDIR, "Chapter7.2.1_Pianka's_nich_overlap_individual_level_asv_abun_4th.csv"))
+
+# compare to use div_asv_count_tab
+# use div_asv_count_tab_percent_4th will make small overlap value higher (e.g., 0.00005 -> 0.01456)
+# but make high overlap value smaller (e.g., 0.999915 -> 0.91576)
+# If overlap index = 1, no changes after using different tables (e.g., 1 -> 1)
+
+##################### asv_incid
+pianka_tab_indi_asv_incid <- spaa::niche.overlap(div_asv_count_tab_percent_occur, method = "pianka")
+write.csv(as.matrix(pianka_tab_indi_asv_incid), paste0(outDIR, "Chapter7.2.1_Pianka's_nich_overlap_individual_level_asv_incid.csv"))
+
+# At the species level
+
+# input:
+# rows: ASV count number
+# cols: species (not individual)
+
+# ASV_count_tab at the species level
+# species_div_asv_count_tab <- otu_table(phyloseq_newcate, taxa_are_rows = T)
+# species_div_asv_count_tab_percent <- prop.table(div_asv_count_tab, margin = 2) * 100
+# species_div_asv_count_tab_percent_4th <- nthroot(div_asv_count_tab_percent, 4)
+# species_div_asv_count_tab_percent_occur <- read_to_occur(species_div_asv_count_tab_percent)
+
+############################## asv_abun
+pianka_tab_spe_asv_abun <- niche.overlap(species_div_asv_count_tab, method = "pianka")
+write.csv(as.matrix(pianka_tab_spe_asv_abun), paste0(outDIR, "Chapter7.2.2_Pianka's_nich_overlap_species_level_asv_abun_count.csv"))
+
+pianka_tab_spe_asv_abun <- niche.overlap(species_div_asv_count_tab_percent, method = "pianka")
+write.csv(as.matrix(pianka_tab_spe_asv_abun), paste0(outDIR, "Chapter7.2.2_Pianka's_nich_overlap_species_level_asv_abun_RRA.csv"))
+
+pianka_tab_spe_asv_abun <- niche.overlap(species_div_asv_count_tab_percent_4th, method = "pianka")
+write.csv(as.matrix(pianka_tab_spe_asv_abun), paste0(outDIR, "Chapter7.2.2_Pianka's_nich_overlap_species_level_asv_abun_4th.csv"))
+
+############################## asv_incid
+pianka_tab_spe_asv_incid <- niche.overlap(species_div_asv_count_tab_percent_occur, method = "pianka")
+
+write.csv(as.matrix(pianka_tab_spe_asv_incid), paste0(outDIR, "Chapter7.2.2_Pianka's_nich_overlap_species_level_asv_incid.csv"))
+
+# View(as.matrix(pianka_tab))
+```
+
+## Visualize Pianka's niche overlap index  
+
+```{r}
+library(qgraph)
+
+############### variable setting
+# 4th rooted format
+pianka_tab <- div_asv_count_tab_percent_4th
+type <- "abun_4th"
+
+# incid
+pianka_tab <- div_asv_count_tab_percent_occur
+type <- "incid"
+
+############### output the pianka index
+pianka_tab_indi <- spaa::niche.overlap(pianka_tab, method = "pianka")
+write.csv(as.matrix(pianka_tab_indi), paste0(outDIR, "Chapter7.2.1_Pianka's_nich_overlap_individual_level_asv_", type, ".csv"))
+
+############### network plot
+group_index <- setNames(seq_along(colnames(as.matrix(pianka_tab_indi))), colnames(as.matrix(pianka_tab_indi)))
+group_pianka <- lapply(species_list, function(group) {unname(as.numeric(group_index[group]))})
+
+pdf(paste0(outDIR, "Chapter7.2.1_Pianka's_nich_overlap_individual_level_asv_", type, "_qgraph.pdf"), width = 10, height = 7) # default 7*7
+p_pianka <- qgraph(as.matrix(pianka_tab_indi),
+                   groups = group_pianka,
+                   color = color_species_level,
+                   borders = FALSE,
+                   node.width = 1, node.height = 1,
+                   edge.color = "black",
+                   labels = FALSE)
+dev.off()
+
+# ggsave(paste0(outDIR, "Chapter7_Pianka's_nich_overlap_individual_level_asv_abun_qgraph.pdf"), plot = p_pianka)
+# ggsave not work
+
+# try different color for intra or inter genus link
+pianka_tab_indi_v2 <- as.matrix(pianka_tab_indi)
+
+# genus_list <- sample_list(meta_tab, "Species_Name", species_level, paste0(inDIR, "Genus_list_MC_rmB_Unk_tidy_check_cated.rds"))
+
+# for intra genus link, make negtive value
+for (species in species_list) {
+  for (i in seq_along(species)) {
+    for (j in seq_along(species)) {
+      if (i != j) {
+        pianka_tab_indi_v2[species[[i]], species[[j]]] <- -pianka_tab_indi_v2[species[[i]], species[[j]]]
+      }
+    }
+  }
+}
+
+pdf(paste0(outDIR, "Chapter7.2.1_Pianka's_nich_overlap_individual_level_asv_", type, "_qgraph_v2.pdf"), width = 10, height = 7) # default 7*7
+p_pianka <- qgraph(pianka_tab_indi_v2,
+                   groups = group_pianka,
+                   color = color_species_level,
+                   borders = FALSE,
+                   node.width = 1, node.height = 1,
+                   posCol = "black",
+                   negCol = "darkgreen",
+                   labels = FALSE)
+legend("bottomright", 
+       legend = c("Interspecific overlap", "Intraspecific overlap"),
+       fill = c("black", "darkgreen"),
+       border = FALSE, bty = "n")
+dev.off()
+```
+
+
